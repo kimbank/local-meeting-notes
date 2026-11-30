@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sotes",
+  "version": "0.1.0",
+  "identifier": "com.semnil5202.localmeetingnotes",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "Sotes", "hiddenTitle": true, "width": 1250, "height": 840, "minWidth": 720, "minHeight": 540 }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self'; media-src 'self' asset: http://asset.localhost; style-src 'self'",
+      "assetProtocol": { "enable": true, "scope": ["$APPDATA/meetings/*/original.*"] }
+    }
+  },
+  "bundle": { "active": true, "targets": ["app"], "resources": ["runtime/ffmpeg", "runtime/whisper-cli", "runtime/sherpa-onnx-offline-speaker-diarization"], "icon": ["icons/icon.png", "icons/icon.icns"] }
+}
