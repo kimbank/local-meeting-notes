@@ -8,6 +8,7 @@ const paths = {
   pause: 'M9 6v12 M15 6v12',
   stop: 'M7 7h10v10H7z',
   chevron: 'm7 10 5 5 5-5',
+  plus: 'M12 5v14M5 12h14',
   file: 'M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z M13 3v6h6 M8.5 15h1.5l1.5-2 1.5 4 1.5-2H16',
   copy: 'M8 8h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2z M16 4H6a2 2 0 0 0-2 2v10',
   summary: 'M9 5h11 M9 12h11 M9 19h11 M4 5h.01 M4 12h.01 M4 19h.01',

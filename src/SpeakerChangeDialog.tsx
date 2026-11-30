@@ -23,12 +23,14 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const input = useRef<HTMLInputElement>(null);
+  const addInput = useRef<HTMLInputElement>(null);
+  const addTrigger = useRef<HTMLButtonElement>(null);
   const options = useRef<HTMLDivElement>(null);
   const sourceRow = useRef<HTMLDivElement>(null);
   const renameInput = useRef<HTMLInputElement>(null);
   const renameTrigger = useRef<HTMLButtonElement>(null);
   const [name, setName] = useState('');
+  const [adding, setAdding] = useState(false);
   const [selected, setSelected] = useState(selection.source);
   const [scope, setScope] = useState<SpeakerScope>('turn');
   const [saving, setSaving] = useState(false);
@@ -38,11 +40,12 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
   const renameDraft = editing?.name.trim() ?? '';
   const canRename = editingId != null && !!renameDraft && renameDraft !== speakers[editingId];
   const draft = name.trim();
-  const matching = Object.entries(speakers).find(([, label]) => label === draft);
-  const targetId = matching ? Number(matching[0]) : selected;
-  const newName = draft && !matching;
-  const target: SpeakerTarget | undefined = newName ? { kind: 'new', name: draft }
-    : targetId != null && targetId !== selection.source ? { kind: 'existing', id: targetId } : undefined;
+  const matching = draft ? Object.entries(speakers).find(([, label]) => label === draft) : undefined;
+  const targetId = adding ? (matching ? Number(matching[0]) : null) : selected;
+  const target: SpeakerTarget | undefined = targetId != null && targetId !== selection.source
+    ? { kind: 'existing', id: targetId }
+    : adding && draft && !matching ? { kind: 'new', name: draft } : undefined;
+  const addAvatar = <span className="speaker-avatar" aria-hidden="true"><Icon name="plus" /></span>;
 
   useLayoutEffect(() => {
     const panel = dialog.current;
@@ -59,7 +62,6 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
     }
     if (!panel.open) panel.showModal();
     position();
-    input.current?.focus({ preventScroll: true });
     const list = options.current;
     const row = sourceRow.current;
     if (list && row) {
@@ -72,9 +74,18 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
         list.scrollTop -= listBounds.top - rowBounds.top;
       }
     }
+    const sizeObserver = new ResizeObserver(position);
+    sizeObserver.observe(panel);
     window.addEventListener('resize', position);
-    return () => window.removeEventListener('resize', position);
+    return () => {
+      sizeObserver.disconnect();
+      window.removeEventListener('resize', position);
+    };
   }, [selection.anchor]);
+
+  useLayoutEffect(() => {
+    if (adding) addInput.current?.focus();
+  }, [adding]);
 
   useLayoutEffect(() => {
     if (editingId != null) {
@@ -89,14 +100,19 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
     window.requestAnimationFrame(() => renameTrigger.current?.focus({ preventScroll: true }));
   }
 
+  function closeAdd(restoreFocus = false) {
+    setAdding(false);
+    setName('');
+    setError('');
+    if (restoreFocus) window.requestAnimationFrame(() => addTrigger.current?.focus({ preventScroll: true }));
+  }
+
   async function saveRename() {
     if (!editing || !canRename || saving) return;
-    const previousName = speakers[editing.id];
     setSaving(true);
     setError('');
     try {
       await onRename(editing.id, renameDraft);
-      if (draft === previousName) setName(renameDraft);
       closeRename();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -125,8 +141,10 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
       onClose();
     }}
       onCancel={(event) => {
-        if (saving || editing) event.preventDefault();
-        if (editing && !saving) closeRename();
+        if (saving || editing || adding) event.preventDefault();
+        if (saving) return;
+        if (editing) closeRename();
+        if (adding) closeAdd(true);
       }}
       onClick={(event) => { if (!saving && event.target === dialog.current) dialog.current?.close(); }}>
       <form onSubmit={(event) => { event.preventDefault(); void (editing ? saveRename() : save()); }}>
@@ -135,12 +153,10 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
           <button className="speaker-dismiss" type="button" aria-label="닫기" disabled={saving}
             onClick={() => dialog.current?.close()}><Icon name="close" /></button>
         </div>
-        <input ref={input} className="speaker-change-name" aria-label="참여자 이름 직접 입력" placeholder="이름 직접 입력"
-          value={name} maxLength={50} disabled={saving || !!editing} onChange={(event) => setName(event.target.value)} />
         <div ref={options} className="speaker-options" role="group" aria-label="기존 참여자">
           {Object.entries(speakers).map(([id, label]) => {
             const value = Number(id);
-            const active = !newName && value === targetId;
+            const active = value === targetId;
             const editor = editing?.id === value ? editing : null;
             return (
               <div ref={value === selection.source ? sourceRow : undefined}
@@ -153,8 +169,8 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
                   </div>
                 ) : (
                   <button className="speaker-option" type="button" aria-pressed={active} disabled={saving || !!editing}
-                    onClick={() => { setSelected(value); setName(''); }}>
-                    <SpeakerAvatar id={value} name={label} /><span>{label}</span>{active && <Icon name="check" />}
+                    onClick={() => { setSelected(value); closeAdd(); }}>
+                    <SpeakerAvatar id={value} name={label} /><span>{label}</span>
                   </button>
                 )}
                 <div className="speaker-option-actions">
@@ -163,7 +179,7 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
                     disabled={saving || (editor ? !canRename : !!editing)}
                     onClick={editor ? undefined : (event) => {
                       renameTrigger.current = event.currentTarget;
-                      setError('');
+                      closeAdd();
                       setEditing({ id: value, name: label });
                     }}>
                     <Icon name={editor ? 'check' : 'pencil'} />
@@ -175,6 +191,23 @@ export default function SpeakerChangeDialog({ selection, speakers, onChange, onR
             );
           })}
         </div>
+        {adding ? (
+          <div className="speaker-option-row speaker-add">
+            <div className="speaker-rename-field">
+              {addAvatar}
+              <input ref={addInput} className="speaker-change-name" aria-label="새 참여자 이름" placeholder="새 참여자 이름"
+                value={name} maxLength={50} disabled={saving} onChange={(event) => setName(event.target.value)} />
+            </div>
+            <button className="speaker-dismiss" type="button" aria-label="참여자 추가 취소" disabled={saving}
+              onClick={() => closeAdd(true)}><Icon name="close" /></button>
+          </div>
+        ) : (
+          <button ref={addTrigger} className="speaker-option speaker-add" type="button" disabled={saving || !!editing}
+            onClick={() => { setError(''); setAdding(true); }}>
+            {addAvatar}
+            <span>직접 추가</span>
+          </button>
+        )}
         <fieldset className="speaker-scopes" disabled={saving || !!editing}>
           <legend>변경 범위</legend>
           {scopes.map(([value, label]) => <label key={value}>
