@@ -8,12 +8,16 @@ mod processing_queue;
 mod recording;
 mod store;
 
+use pipeline::JobControl;
 use processing_queue::ProcessingQueue;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::PathBuf,
-    sync::{atomic::Ordering, mpsc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
 };
 use store::{Meeting, Models, SpeakerModels, Store};
 use tauri::{AppHandle, Emitter, Manager};
@@ -23,10 +27,40 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 struct Workspace {
     store: Store,
-    processing: Mutex<()>,
-    processing_queue: Mutex<ProcessingQueue<ProcessingJob>>,
-    processing_progress: Mutex<Option<ProcessingProgress>>,
+    whisper: Mutex<()>,
+    processing: Mutex<Processing>,
+    processing_stopped: Condvar,
+    processing_progress: Mutex<[Option<ProcessingProgress>; 2]>,
     recorder: Mutex<recording::Recorder>,
+}
+
+#[derive(Default)]
+struct Processing {
+    queues: [ProcessingQueue<ProcessingJob>; 2],
+    active: [Option<(String, Arc<AtomicBool>)>; 2],
+    deleting: HashSet<String>,
+}
+
+impl Processing {
+    fn active_for<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a AtomicBool> + 'a {
+        self.active
+            .iter()
+            .flatten()
+            .filter_map(move |(meeting, cancelled)| (meeting == id).then_some(cancelled.as_ref()))
+    }
+
+    fn begin_deletion(&mut self, id: &str) -> Result<()> {
+        if !self.deleting.insert(id.to_owned()) {
+            return Err("이미 삭제 중인 녹음입니다.".into());
+        }
+        for queue in &mut self.queues {
+            queue.retain(|job| job.meeting_id() != id);
+        }
+        for cancelled in self.active_for(id) {
+            cancelled.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 enum ProcessingJob {
@@ -34,11 +68,33 @@ enum ProcessingJob {
     Speakers(Meeting, SpeakerModels),
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ProcessingStage {
+    Transcript,
+    Speakers,
+}
+
+impl ProcessingJob {
+    fn meeting_id(&self) -> &str {
+        match self {
+            Self::Transcript(meeting, ..) | Self::Speakers(meeting, ..) => &meeting.id,
+        }
+    }
+
+    fn stage(&self) -> ProcessingStage {
+        match self {
+            Self::Transcript(..) => ProcessingStage::Transcript,
+            Self::Speakers(..) => ProcessingStage::Speakers,
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProcessingProgress {
     meeting_id: String,
-    stage: &'static str,
+    stage: ProcessingStage,
     percent: u8,
 }
 
@@ -52,7 +108,7 @@ struct Overview {
     speaker_engine_ready: bool,
     recording_status: &'static str,
     recording_elapsed: u64,
-    processing_progress: Option<ProcessingProgress>,
+    processing_progress: Vec<ProcessingProgress>,
 }
 
 #[tauri::command]
@@ -84,7 +140,8 @@ async fn overview(app: AppHandle) -> std::result::Result<Overview, String> {
                 .processing_progress
                 .lock()
                 .ok()
-                .and_then(|progress| progress.clone()),
+                .map(|progress| progress.iter().flatten().cloned().collect())
+                .unwrap_or_default(),
         })
     })
     .await
@@ -102,7 +159,93 @@ async fn import_audio(app: AppHandle, path: PathBuf) -> std::result::Result<Meet
 
 #[tauri::command]
 async fn delete_meeting(app: AppHandle, id: String) -> std::result::Result<(), String> {
-    background(move || app.state::<Workspace>().store.delete_meeting(&id)).await
+    background(move || {
+        let state = app.state::<Workspace>();
+        let mut recorder = state.recorder.lock().map_err(|_| INTERRUPTED)?;
+        let mut processing = state.processing.lock().expect("processing");
+        processing.begin_deletion(&id)?;
+        drop(processing);
+
+        let had_recording = recorder.active_id() == Some(id.as_str());
+        if had_recording {
+            recorder.cancel();
+            set_recording_priority(&app, false);
+        }
+        drop(recorder);
+
+        let processing = state.processing.lock().expect("processing");
+        let processing = state
+            .processing_stopped
+            .wait_while(processing, |processing| {
+                processing.active_for(&id).next().is_some()
+            })
+            .expect("processing");
+        drop(processing);
+        let result = state.store.delete_meeting(&id, had_recording);
+        if had_recording {
+            if let Err(error) = &result {
+                let _ = state.store.fail(&id, &error.to_string());
+            }
+        }
+        state
+            .processing
+            .lock()
+            .expect("processing")
+            .deleting
+            .remove(&id);
+        let _ = app.emit("processing-state-changed", ());
+        result
+    })
+    .await
+}
+
+#[test]
+fn deleting_one_meeting_only_cancels_its_active_and_queued_work() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let store = Store::new(scratch.path().join("app-data"))?;
+    let source = scratch.path().join("test.wav");
+    fs::write(&source, "test audio")?;
+    let target = store.import_audio(&source, "queued")?;
+    let other = store.import_audio(&source, "queued")?;
+    let target_cancelled = Arc::new(AtomicBool::new(false));
+    let other_cancelled = Arc::new(AtomicBool::new(false));
+    let mut processing = Processing::default();
+    processing.active = [
+        Some((target.id.clone(), Arc::clone(&target_cancelled))),
+        Some((other.id.clone(), Arc::clone(&other_cancelled))),
+    ];
+    let models = || Models {
+        whisper: PathBuf::new(),
+    };
+    processing.queues[0].enqueue(ProcessingJob::Transcript(
+        target.clone(),
+        models(),
+        Default::default(),
+    ));
+    processing.queues[0].enqueue(ProcessingJob::Transcript(
+        other.clone(),
+        models(),
+        Default::default(),
+    ));
+    assert!(store.begin_transcription(&target.id)?);
+    processing.begin_deletion(&target.id)?;
+    assert!(processing.begin_deletion(&target.id).is_err());
+    assert!(target_cancelled.load(Ordering::Acquire));
+    assert!(!other_cancelled.load(Ordering::Acquire));
+    assert!(processing.active_for(&target.id).next().is_some());
+    assert!(store.delete_meeting(&target.id, false).is_err());
+    store.fail(&target.id, "cancelled")?;
+    processing.active[0] = None;
+    assert!(processing.active_for(&target.id).next().is_none());
+    store.delete_meeting(&target.id, false)?;
+    assert!(!std::path::Path::new(&target.original).exists());
+    assert!(std::path::Path::new(&other.original).exists());
+    assert_eq!(
+        processing.queues[0].next_job().unwrap().meeting_id(),
+        other.id
+    );
+    assert!(processing.queues[0].next_job().is_none());
+    Ok(())
 }
 
 fn add_audio(app: &AppHandle, path: &std::path::Path) -> Result<Meeting> {
@@ -157,16 +300,18 @@ async fn start_recording(app: AppHandle, title: String) -> std::result::Result<M
                 return Err(error);
             }
         };
-        drop(recorder);
-        if let Some((models, _, receiver)) = channel {
+        if let Some((models, sender, receiver)) = channel {
+            drop(sender);
             let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let preview_cancelled = Arc::clone(&cancelled);
+            let worker = std::thread::spawn(move || {
                 let state = app.state::<Workspace>();
                 for chunk in receiver {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(_guard) = state.processing.try_lock() else {
+                    let Ok(_guard) = state.whisper.try_lock() else {
                         continue;
                     };
                     if stop.load(Ordering::Acquire) {
@@ -176,6 +321,10 @@ async fn start_recording(app: AppHandle, title: String) -> std::result::Result<M
                         |name| pipeline::engine(&app, name),
                         &models,
                         chunk,
+                        JobControl {
+                            cancelled: &preview_cancelled,
+                            progress: None,
+                        },
                     ) {
                         Ok(part) => {
                             if let Ok(mut transcript) = preview.lock() {
@@ -183,10 +332,14 @@ async fn start_recording(app: AppHandle, title: String) -> std::result::Result<M
                                 transcript.parts.push(part);
                             }
                         }
-                        Err(error) => eprintln!("Could not transcribe recording preview: {error}"),
+                        Err(error) if !preview_cancelled.load(Ordering::Acquire) => {
+                            eprintln!("Could not transcribe recording preview: {error}");
+                        }
+                        Err(_) => break,
                     }
                 }
             });
+            recorder.set_preview_worker(cancelled, worker);
         }
         Ok(meeting)
     })
@@ -369,68 +522,70 @@ fn process_speakers(app: AppHandle, meeting: Meeting, models: SpeakerModels) {
 
 fn enqueue_job(app: &AppHandle, job: ProcessingJob) {
     let state = app.state::<Workspace>();
-    let should_start = state
-        .processing_queue
-        .lock()
-        .expect("processing queue")
-        .enqueue(job);
+    let stage = job.stage();
+    let should_start = {
+        let mut processing = state.processing.lock().expect("processing");
+        if processing.deleting.contains(job.meeting_id()) {
+            return;
+        }
+        processing.queues[stage as usize].enqueue(job)
+    };
     if should_start {
-        run_processing_queue(app.clone());
+        run_processing_queue(app.clone(), stage);
     }
     let _ = app.emit("processing-state-changed", ());
 }
 
 fn set_recording_priority(app: &AppHandle, recording: bool) {
     let state = app.state::<Workspace>();
-    let should_start = state
-        .processing_queue
-        .lock()
-        .expect("processing queue")
-        .set_recording(recording);
+    let should_start = state.processing.lock().expect("processing").queues
+        [ProcessingStage::Transcript as usize]
+        .set_paused(recording);
     if should_start {
-        run_processing_queue(app.clone());
+        run_processing_queue(app.clone(), ProcessingStage::Transcript);
     }
 }
 
-fn run_processing_queue(app: AppHandle) {
+fn run_processing_queue(app: AppHandle, stage: ProcessingStage) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Workspace>();
+        let lane = stage as usize;
         loop {
-            let job = state
-                .processing_queue
-                .lock()
-                .expect("processing queue")
-                .next_job();
-            let Some(job) = job else { break };
-            let (meeting_id, stage) = match &job {
-                ProcessingJob::Transcript(meeting, ..) => (&meeting.id, "transcript"),
-                ProcessingJob::Speakers(meeting, ..) => (&meeting.id, "speakers"),
+            let (job, cancelled) = {
+                let mut processing = state.processing.lock().expect("processing");
+                let Some(job) = processing.queues[lane].next_job() else {
+                    break;
+                };
+                let cancelled = Arc::new(AtomicBool::new(false));
+                processing.active[lane] =
+                    Some((job.meeting_id().to_owned(), Arc::clone(&cancelled)));
+                (job, cancelled)
             };
             if let Ok(mut progress) = state.processing_progress.lock() {
-                *progress = Some(ProcessingProgress {
-                    meeting_id: meeting_id.clone(),
+                progress[lane] = Some(ProcessingProgress {
+                    meeting_id: job.meeting_id().to_owned(),
                     stage,
                     percent: 0,
                 });
             }
             let report = |percent| {
                 if let Ok(mut progress) = state.processing_progress.lock() {
-                    if let Some(progress) = progress.as_mut() {
+                    if let Some(progress) = progress[lane].as_mut() {
                         progress.percent = percent;
                     }
                 }
             };
+            let control = JobControl {
+                cancelled: &cancelled,
+                progress: Some(&report),
+            };
             match job {
                 ProcessingJob::Transcript(meeting, models, preview) => {
-                    run_transcript_job(&app, &state, meeting, models, preview, &report);
+                    run_transcript_job(&app, &state, meeting, models, preview, control);
                 }
                 ProcessingJob::Speakers(meeting, models) => {
-                    let result = match state.processing.lock() {
-                        Ok(_guard) => {
-                            diarization::run(&app, &state.store, &meeting, &models, None, &report)
-                        }
-                        Err(_) => Err(INTERRUPTED.into()),
-                    };
+                    let result =
+                        diarization::run(&app, &state.store, &meeting, &models, None, control);
                     if let Err(error) = result {
                         if let Err(write_error) =
                             state.store.fail_speakers(&meeting.id, &error.to_string())
@@ -441,8 +596,10 @@ fn run_processing_queue(app: AppHandle) {
                 }
             }
             if let Ok(mut progress) = state.processing_progress.lock() {
-                *progress = None;
+                progress[lane] = None;
             }
+            state.processing.lock().expect("processing").active[lane] = None;
+            state.processing_stopped.notify_all();
             let _ = app.emit("processing-state-changed", ());
         }
     });
@@ -454,7 +611,7 @@ fn run_transcript_job(
     meeting: Meeting,
     models: Models,
     preview: recording::Preview,
-    progress: pipeline::Progress<'_>,
+    control: JobControl<'_>,
 ) {
     let speaker_models = if pipeline::engine(app, diarization::ENGINE).is_some() {
         match state.store.speaker_models() {
@@ -467,7 +624,7 @@ fn run_transcript_job(
     } else {
         None
     };
-    let result = match state.processing.lock() {
+    let result = match state.whisper.lock() {
         Ok(_guard) => pipeline::run(
             app,
             &state.store,
@@ -478,7 +635,7 @@ fn run_transcript_job(
                 .lock()
                 .map(|mut transcript| std::mem::take(&mut *transcript))
                 .unwrap_or_default(),
-            progress,
+            control,
         ),
         Err(_) => Err(INTERRUPTED.into()),
     };
@@ -522,9 +679,10 @@ fn main() {
             }
             app.manage(Workspace {
                 store,
-                processing: Mutex::new(()),
-                processing_queue: Mutex::new(ProcessingQueue::default()),
-                processing_progress: Mutex::new(None),
+                whisper: Mutex::new(()),
+                processing: Mutex::new(Processing::default()),
+                processing_stopped: Condvar::new(),
+                processing_progress: Mutex::new(Default::default()),
                 recorder: Mutex::new(recording::Recorder::default()),
             });
             Ok(())

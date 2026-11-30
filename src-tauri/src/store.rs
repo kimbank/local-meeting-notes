@@ -307,16 +307,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_meeting(&self, id: &str) -> Result<()> {
+    pub fn delete_meeting(&self, id: &str, stopped_local_recording: bool) -> Result<()> {
         Uuid::parse_str(id)?;
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let removed = tx.execute(
-            "DELETE FROM meetings WHERE id=?1 AND status NOT IN ('recording','queued','transcribing')
+            "DELETE FROM meetings WHERE id=?1 AND status != 'transcribing'
+             AND (status != 'recording' OR ?2)
              AND NOT EXISTS (
-                SELECT 1 FROM speaker_runs WHERE meeting_id=?1 AND status IN ('queued','running')
+                SELECT 1 FROM speaker_runs WHERE meeting_id=?1 AND status='running'
              )",
-            [id],
+            params![id, stopped_local_recording],
         )?;
         if removed == 0 {
             let exists: bool = tx.query_row(
@@ -489,12 +490,12 @@ impl Store {
         Ok(meeting)
     }
 
-    pub fn set_status(&self, id: &str, status: &str) -> Result<()> {
-        self.connect()?.execute(
-            "UPDATE meetings SET status=?2 WHERE id=?1",
-            params![id, status],
+    pub fn begin_transcription(&self, id: &str) -> Result<bool> {
+        let updated = self.connect()?.execute(
+            "UPDATE meetings SET status='transcribing' WHERE id=?1 AND status='queued'",
+            [id],
         )?;
-        Ok(())
+        Ok(updated > 0)
     }
 
     pub fn save_transcript(
@@ -746,12 +747,12 @@ impl Store {
         Ok(Some(meeting))
     }
 
-    pub fn set_speaker_status(&self, id: &str, status: &str, error: Option<&str>) -> Result<()> {
-        self.connect()?.execute(
-            "UPDATE speaker_runs SET status=?2,error=?3 WHERE meeting_id=?1",
-            params![id, status, error],
+    pub fn begin_speaker_analysis(&self, id: &str) -> Result<bool> {
+        let updated = self.connect()?.execute(
+            "UPDATE speaker_runs SET status='running',error=NULL WHERE meeting_id=?1 AND status='queued'",
+            [id],
         )?;
-        Ok(())
+        Ok(updated > 0)
     }
 
     pub fn fail_speakers(&self, id: &str, reason: &str) -> Result<()> {
@@ -1018,17 +1019,19 @@ mod tests {
         let source = scratch.path().join("test.wav");
         fs::write(&source, "test audio")?;
         let meeting = store.import_audio(&source, "queued")?;
-        assert!(store.delete_meeting(&meeting.id).is_err());
+        assert!(store.begin_transcription(&meeting.id)?);
+        assert!(store.delete_meeting(&meeting.id, false).is_err());
         assert!(Path::new(&meeting.original).exists());
-        store.set_status(&meeting.id, "ready")?;
+        store.save_transcript(&meeting.id, &[], 1.0, false)?;
         store.connect()?.execute(
-            "INSERT INTO speaker_runs(meeting_id,status) VALUES(?1,'running')",
+            "INSERT INTO speaker_runs(meeting_id,status) VALUES(?1,'queued')",
             [&meeting.id],
         )?;
-        assert!(store.delete_meeting(&meeting.id).is_err());
-        store.set_speaker_status(&meeting.id, "ready", None)?;
-        store.delete_meeting(&meeting.id)?;
-        store.delete_meeting(&meeting.id)?;
+        assert!(store.begin_speaker_analysis(&meeting.id)?);
+        assert!(store.delete_meeting(&meeting.id, false).is_err());
+        store.save_speakers(&meeting.id, &SpeakerLabels::default())?;
+        store.delete_meeting(&meeting.id, false)?;
+        store.delete_meeting(&meeting.id, false)?;
         assert!(store.list()?.is_empty());
         assert!(!Path::new(&meeting.original).exists());
         assert!(source.exists());
@@ -1040,6 +1043,37 @@ mod tests {
             0
         );
         assert!(store.queue_speakers(&meeting.id, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_queued_meetings_cannot_start_processing() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let store = Store::new(scratch.path().join("app-data"))?;
+        let source = scratch.path().join("test.wav");
+        fs::write(&source, "test audio")?;
+
+        let awaiting_transcript = store.import_audio(&source, "queued")?;
+        store.delete_meeting(&awaiting_transcript.id, false)?;
+        assert!(!store.begin_transcription(&awaiting_transcript.id)?);
+        assert!(!Path::new(&awaiting_transcript.original).exists());
+
+        let awaiting_speakers = store.import_audio(&source, "queued")?;
+        let segments = [Segment {
+            id: 1,
+            start: 0.0,
+            end: 1.0,
+            text: "회의 내용".into(),
+        }];
+        assert!(store
+            .save_transcript(&awaiting_speakers.id, &segments, 1.0, true)?
+            .is_some());
+        store.delete_meeting(&awaiting_speakers.id, false)?;
+        assert!(!store.begin_speaker_analysis(&awaiting_speakers.id)?);
+        assert!(!Path::new(&awaiting_speakers.original).exists());
+
+        assert!(store.list()?.is_empty());
+        assert!(source.exists());
         Ok(())
     }
 

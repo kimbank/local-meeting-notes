@@ -29,17 +29,17 @@ type Overview = {
   meetings: Meeting[]; modelsReady: boolean; missingEngines: string[];
   speakerModelsReady: boolean; speakerEngineReady: boolean;
   recordingStatus: 'idle' | 'recording' | 'saved'; recordingElapsed: number;
-  processingProgress?: { meetingId: string; stage: 'transcript' | 'speakers'; percent: number } | null;
+  processingProgress: { meetingId: string; stage: 'transcript' | 'speakers'; percent: number }[];
 };
 type Task = 'import' | 'models' | 'process' | 'record' | 'speakers' | 'speaker-pack' | 'delete';
 type TitleEdit = { original: string; text: string };
 type TranscriptDraft = { title: TitleEdit; turns: Record<number, { turn: DisplayTurn; text: string }> };
 const initial: Overview = {
   meetings: [], modelsReady: false, missingEngines: [], speakerModelsReady: false,
-  speakerEngineReady: false, recordingStatus: 'idle', recordingElapsed: 0,
+  speakerEngineReady: false, recordingStatus: 'idle', recordingElapsed: 0, processingProgress: [],
 };
 const statusLabels: Record<Status, string> = {
-  recording: '녹음 중', waiting: '처리 대기', queued: '확정 전사 대기 중', transcribing: '전사 중',
+  recording: '녹음 중', waiting: '처리 대기', queued: '전사 대기 중', transcribing: '전사 중',
   ready: '완료', failed: '다시 시도 필요',
 };
 const dateLabel = new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: 'short', day: 'numeric' });
@@ -79,22 +79,8 @@ export default function App() {
   const importLabel = task === 'import' ? '가져오는 중…' : '녹음 가져오기';
   const working = recording || data.meetings.some((entry) =>
     ['queued', 'transcribing'].includes(entry.status) || speakersBusy(entry.diarization));
-  const hasQueuedWork = data.meetings.some((entry) =>
-    entry.status === 'queued' || entry.diarization.status === 'queued');
-  const runningWork = data.meetings.some((entry) => entry.diarization.status === 'running')
-    ? '참여자 분리'
-    : data.meetings.some((entry) => entry.status === 'transcribing') ? '전사' : undefined;
+  const transcriptRunning = data.meetings.some((entry) => entry.status === 'transcribing');
   const setupNeeded = !data.modelsReady || data.missingEngines.length > 0;
-  const liveWaitMessage = recording && runningWork && !setupNeeded
-    ? `현재 ${runningWork} 작업이 끝나면 실시간 전사를 시작합니다.`
-    : '';
-  const queueNotice = liveWaitMessage
-    ? liveWaitMessage
-    : hasQueuedWork && recording
-      ? '녹음이 끝나면 대기 중인 작업을 진행합니다.'
-      : hasQueuedWork && runningWork
-        ? '현재 전사 또는 참여자 분리가 완료되면 대기 중인 작업을 진행합니다.'
-        : '';
 
   const refresh = useCallback(async () => {
     if (!desktop) return;
@@ -285,17 +271,15 @@ export default function App() {
                     </small>
                   </span>
                 </button>
-                {!['recording', 'queued', 'transcribing'].includes(entry.status) && !speakersBusy(entry.diarization) && (
-                  <button type="button" className="meeting-delete" disabled={!desktop || !!task}
-                    aria-label={`${entry.title} 삭제`} title="녹음 삭제"
-                    onClick={() => {
-                      const confirmDelete = () => { setDeleteError(''); setDeleteTarget(entry); };
-                      if (selected?.id === entry.id) void withNoteSaved(confirmDelete);
-                      else confirmDelete();
-                    }}>
-                    <Icon name="trash" />
-                  </button>
-                )}
+                <button type="button" className="meeting-delete" disabled={!desktop || !!task}
+                  aria-label={`${entry.title} 삭제`} title="녹음 삭제"
+                  onClick={() => {
+                    const confirmDelete = () => { setDeleteError(''); setDeleteTarget(entry); };
+                    if (selected?.id === entry.id) void withNoteSaved(confirmDelete);
+                    else confirmDelete();
+                  }}>
+                  <Icon name="trash" />
+                </button>
               </div>
             ))}
             {!filtered.length && query.trim() && <p className="list-empty">일치하는 회의가 없습니다.</p>}
@@ -322,7 +306,6 @@ export default function App() {
 
       <main className="main">
         <div className="content-shell">
-          {queueNotice && <p className="processing-queue-notice" role="status">{queueNotice}</p>}
           {error && <div role="alert" className="error-banner">{error}</div>}
           {!settingsOpen && setupNeeded && (
             <section className="setup" aria-label="오프라인 모델 준비">
@@ -358,7 +341,7 @@ export default function App() {
               onProcess={() => void perform('process', () => invoke('start_processing', { id: selected.id }))}
               recording={recording}
               previewReady={!setupNeeded}
-              liveWaitMessage={liveWaitMessage}
+              transcriptRunning={transcriptRunning}
               processingProgress={data.processingProgress}
               speakerBusy={!!task}
               onRetrySpeakers={() => void perform('speakers', () => invoke('start_speaker_analysis', { id: selected.id }))}
@@ -423,7 +406,7 @@ export default function App() {
 }
 
 function MeetingDetail({
-  meeting, summaryPrompt, canProcess, onProcess, recording, previewReady, liveWaitMessage, processingProgress, speakerBusy,
+  meeting, summaryPrompt, canProcess, onProcess, recording, previewReady, transcriptRunning, processingProgress, speakerBusy,
   onRetrySpeakers, onRenameParticipant, onAssign,
   transcriptDraft, onEditTranscript, onEditTitle, onEditText, onCancelTranscript, onSaveTranscript,
   noteDraft, noteError, savingNote, canOpenNote, onOpenNote, onEditNote, afterSavingNote,
@@ -434,7 +417,7 @@ function MeetingDetail({
   onProcess: () => void;
   recording: boolean;
   previewReady: boolean;
-  liveWaitMessage: string;
+  transcriptRunning: boolean;
   processingProgress: Overview['processingProgress'];
   speakerBusy: boolean;
   onRetrySpeakers: () => void;
@@ -460,7 +443,15 @@ function MeetingDetail({
   const followPreview = useRef(true);
   const live = meeting.status === 'recording';
   const liveParagraphs = useMemo(() => live ? groupLiveTranscript(meeting.segments) : [], [live, meeting.segments]);
-  const liveWaiting = live && Boolean(liveWaitMessage);
+  const liveWaiting = live && recording && previewReady && transcriptRunning;
+  const liveTranscribing = live && recording && previewReady && !liveWaiting && meeting.segments.length > 0;
+  const liveHelp = !recording ? '녹음 저장을 다시 시도해 주세요.'
+    : !previewReady ? '모델 팩과 실행 엔진이 준비되면 저장한 녹음을 전사할 수 있습니다.'
+      : liveWaiting ? '다른 회의의 전사가 끝나면 실시간 전사를 시작합니다.'
+        : liveTranscribing ? null : '음성이 들어오면 전사문을 표시합니다.';
+  const queuedTranscriptHelp = recording ? '현재 녹음이 끝나면 이 회의의 전사를 시작합니다.'
+    : transcriptRunning ? '다른 회의의 전사가 끝나면 이 회의의 전사를 시작합니다.'
+      : '곧 이 회의의 전사를 시작합니다.';
   const [speakerSelection, setSpeakerSelection] = useState<SpeakerSelection | null>(null);
   const [time, setTime] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
@@ -495,8 +486,9 @@ function MeetingDetail({
   const separatingSpeakers = speakersBusy(meeting.diarization);
   const activeStage = transcribing ? 'transcript'
     : meeting.diarization.status === 'running' ? 'speakers' : undefined;
-  const processingPercent = processingProgress?.meetingId === meeting.id
-    && processingProgress.stage === activeStage ? processingProgress.percent : undefined;
+  const processingPercent = processingProgress.find(
+    (progress) => progress.meetingId === meeting.id && progress.stage === activeStage,
+  )?.percent;
   const progressSuffix = processingPercent === undefined ? null : (
     <span className="processing-percent">- {processingPercent}%</span>
   );
@@ -597,16 +589,18 @@ function MeetingDetail({
           ) : meeting.status !== 'ready' && (
             <span className={'status ' + meeting.status}>{live && !recording ? '저장 대기' : statusLabels[meeting.status]}</span>
           )}
-          {liveWaiting && (
+          {(liveWaiting || liveTranscribing) && (
             <span className="meeting-progress" role="status">
               <span className="meeting-progress-spinner" aria-hidden="true" />
-              실시간 전사 대기 중
+              {liveWaiting ? '전사 대기 중' : '전사 중'}
             </span>
           )}
           {separatingSpeakers && (
             <span className="meeting-progress" role="status">
               <span className="meeting-progress-spinner" aria-hidden="true" />
-              {meeting.diarization.status === 'queued' ? '참여자 분리 대기 중' : '참여자 분리 중'}
+              {meeting.diarization.status === 'queued'
+                ? '참여자 분리 대기 중 - 다른 회의의 참여자 분리가 끝나면 시작합니다.'
+                : '참여자 분리 중'}
               {activeStage === 'speakers' && progressSuffix}
             </span>
           )}
@@ -679,13 +673,7 @@ function MeetingDetail({
         )}
         {live ? (
           <div aria-label="녹음 중 전사">
-            <p className="detail-empty" role="status">
-              {!recording ? '녹음 저장을 다시 시도해 주세요.'
-                : !previewReady ? '모델 팩과 실행 엔진이 준비되면 저장한 녹음을 전사할 수 있습니다.'
-                  : liveWaiting ? `녹음은 계속됩니다. ${liveWaitMessage}`
-                  : meeting.segments.length ? '실시간 전사중 · 녹음 종료 후 참여자를 구분합니다.'
-                    : '녹음 중 · 음성이 들어오면 전사문을 표시합니다.'}
-            </p>
+            {liveHelp && <p className="detail-empty" role="status">{liveHelp}</p>}
             {meeting.segments.length > 0 && (
               <div className="live-transcript" aria-live="polite" aria-relevant="additions">
                 {liveParagraphs.map((paragraph) => (
@@ -728,9 +716,8 @@ function MeetingDetail({
               })}
             </div>
           </>
-        ) : <p className="detail-empty">
-          {transcribing ? '확정 전사본을 만들고 있습니다.'
-            : busy ? '앞선 작업이 끝나면 확정 전사를 시작합니다.' : '표시할 전사 구간이 없습니다.'}
+        ) : !transcribing && meeting.status !== 'failed' && <p className="detail-empty" role={busy ? 'status' : undefined}>
+          {busy ? queuedTranscriptHelp : '표시할 전사 구간이 없습니다.'}
         </p>
         }
       </div>

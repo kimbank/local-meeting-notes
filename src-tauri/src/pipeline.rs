@@ -6,10 +6,12 @@ use crate::{
 use serde::Deserialize;
 use std::{
     fs::File,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
+    time::Duration,
 };
 use tauri::{AppHandle, Manager};
 
@@ -17,6 +19,24 @@ const ENGINES: [&str; 2] = ["ffmpeg", "whisper-cli"];
 const FINAL_TRANSCRIPT_ARGS: &[&str] = &["--max-context", "0"];
 const REPEATED_FILLER_CONTEXT: f64 = 2.0;
 pub(crate) type Progress<'a> = &'a (dyn Fn(u8) + Sync);
+
+#[derive(Clone, Copy)]
+pub(crate) struct JobControl<'a> {
+    pub cancelled: &'a AtomicBool,
+    pub progress: Option<Progress<'a>>,
+}
+
+impl JobControl<'_> {
+    pub fn check(self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "작업이 취소되었습니다.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn engine(app: &AppHandle, name: &str) -> Option<PathBuf> {
     let bundled = app
@@ -60,7 +80,7 @@ pub fn run(
     models: &Models,
     auto_separate: bool,
     preview: PreviewTranscript,
-    progress: Progress<'_>,
+    control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
     process(
         |name| engine(app, name),
@@ -69,7 +89,7 @@ pub fn run(
         models,
         auto_separate,
         preview,
-        progress,
+        control,
     )
 }
 
@@ -80,8 +100,12 @@ fn process(
     models: &Models,
     auto_separate: bool,
     preview: PreviewTranscript,
-    progress: Progress<'_>,
+    control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
+    if !store.begin_transcription(&meeting.id)? {
+        return Ok(None);
+    }
+    control.check()?;
     if !meeting.segments.is_empty() {
         return store.save_transcript(
             &meeting.id,
@@ -91,10 +115,9 @@ fn process(
         );
     }
 
-    store.set_status(&meeting.id, "transcribing")?;
     let work = tempfile::tempdir()?;
     let wav = work.path().join("audio.wav");
-    normalize_audio(engine_path("ffmpeg"), &meeting.original, &wav)?;
+    normalize_audio(engine_path("ffmpeg"), &meeting.original, &wav, control)?;
 
     let executable = engine_path("whisper-cli");
     let mut audio = hound::WavReader::open(&wav)?;
@@ -102,6 +125,7 @@ fn process(
     let duration = f64::from(audio.duration()) / rate;
     let reused = if preview.model.as_ref() == Some(&models.whisper) {
         merge_preview(preview.parts, duration, |start, end| {
+            control.check()?;
             let first = (start * rate).round() as u32;
             let last = (end * rate).round() as u32;
             if first == last {
@@ -115,10 +139,15 @@ fn process(
                 models,
                 &gap,
                 &output,
-                Some(&|percent| {
-                    let covered = start + (end - start) * f64::from(percent) / 100.0;
-                    progress((100.0 * covered / duration) as u8);
-                }),
+                JobControl {
+                    progress: Some(&|percent| {
+                        if let Some(progress) = control.progress {
+                            let covered = start + (end - start) * f64::from(percent) / 100.0;
+                            progress((100.0 * covered / duration) as u8);
+                        }
+                    }),
+                    ..control
+                },
             )
         })
         .unwrap_or_else(|error| {
@@ -128,6 +157,7 @@ fn process(
     } else {
         None
     };
+    control.check()?;
     let segments = match reused {
         Some(segments) => segments,
         None => transcribe_wav(
@@ -135,17 +165,28 @@ fn process(
             models,
             &wav,
             &work.path().join("transcript"),
-            Some(progress),
+            control,
         )?,
     };
     let segments = retry_repeated_fillers(segments, duration, |start, end| {
+        control.check()?;
         let first = (start * rate).round() as u32;
         let last = (end * rate).round() as u32;
         let output = work.path().join(format!("repeat-{first}-{last}"));
         let clip = output.with_extension("wav");
         write_audio_range(&mut audio, &clip, first, last)?;
-        transcribe_wav(executable.clone(), models, &clip, &output, None)
+        transcribe_wav(
+            executable.clone(),
+            models,
+            &clip,
+            &output,
+            JobControl {
+                progress: None,
+                ..control
+            },
+        )
     });
+    control.check()?;
     store.save_transcript(&meeting.id, &segments, duration, auto_separate)
 }
 
@@ -320,7 +361,9 @@ pub fn transcribe_preview(
     engine_path: impl Fn(&str) -> Option<PathBuf>,
     models: &Models,
     chunk: PreviewChunk,
+    control: JobControl<'_>,
 ) -> Result<PreviewPart> {
+    control.check()?;
     let rate = f64::from(chunk.sample_rate);
     let start = chunk.first_sample as f64 / rate;
     let end = (chunk.first_sample + chunk.samples.len() as u64) as f64 / rate;
@@ -349,6 +392,7 @@ pub fn transcribe_preview(
             engine_path("ffmpeg"),
             input.to_str().ok_or("오디오 경로를 읽을 수 없습니다.")?,
             &wav,
+            control,
         )?;
         wav
     };
@@ -357,7 +401,7 @@ pub fn transcribe_preview(
         models,
         &wav,
         &work.path().join("transcript"),
-        None,
+        control,
     )?;
     for segment in &mut segments {
         segment.start += start;
@@ -375,7 +419,7 @@ fn transcribe_wav(
     models: &Models,
     wav: &Path,
     output: &Path,
-    progress: Option<Progress<'_>>,
+    control: JobControl<'_>,
 ) -> Result<Vec<Segment>> {
     let audio = hound::WavReader::open(wav)?;
     let duration = f64::from(audio.duration()) / f64::from(audio.spec().sample_rate);
@@ -390,14 +434,19 @@ fn transcribe_wav(
         .args(["-l", "ko", "-oj", "-of"])
         .arg(output)
         .args(FINAL_TRANSCRIPT_ARGS);
-    if progress.is_some() {
+    if control.progress.is_some() {
         whisper.arg("--print-progress");
     }
-    run_inference(&mut whisper, "한국어 전사", &["--no-gpu"], progress)?;
+    run_inference(&mut whisper, "한국어 전사", &["--no-gpu"], control)?;
     read_transcript(&output.with_extension("json"), duration)
 }
 
-pub(crate) fn normalize_audio(path: Option<PathBuf>, original: &str, wav: &Path) -> Result<()> {
+pub(crate) fn normalize_audio(
+    path: Option<PathBuf>,
+    original: &str,
+    wav: &Path,
+    control: JobControl<'_>,
+) -> Result<()> {
     let mut ffmpeg = command(path, "ffmpeg")?;
     ffmpeg
         .args([
@@ -422,7 +471,15 @@ pub(crate) fn normalize_audio(path: Option<PathBuf>, original: &str, wav: &Path)
             "pcm_s16le",
         ])
         .arg(wav);
-    run_command(&mut ffmpeg, "오디오 변환")?;
+    run_inference(
+        &mut ffmpeg,
+        "오디오 변환",
+        &[],
+        JobControl {
+            progress: None,
+            ..control
+        },
+    )?;
     Ok(())
 }
 
@@ -433,24 +490,20 @@ pub(crate) fn command(path: Option<PathBuf>, name: &str) -> Result<Command> {
     Ok(command)
 }
 
-pub(crate) fn run_command(command: &mut Command, stage: &str) -> Result<Vec<u8>> {
-    run_inference(command, stage, &[], None)
-}
-
 pub(crate) fn run_inference(
     command: &mut Command,
     stage: &str,
     cpu_args: &[&str],
-    progress: Option<Progress<'_>>,
+    control: JobControl<'_>,
 ) -> Result<Vec<u8>> {
-    let launch = |command: &mut Command| {
-        let result = if let Some(progress) = progress {
+    let launch = |command: &mut Command| -> Result<Output> {
+        control.check()?;
+        if let Some(progress) = control.progress {
             progress(0);
-            streaming_output(command, progress)
-        } else {
-            command.output()
-        };
-        result.map_err(|error| format!("{stage} 실행 오류 ({error})"))
+        }
+        let result = streaming_output(command, control);
+        control.check()?;
+        Ok(result.map_err(|error| format!("{stage} 실행 오류 ({error})"))?)
     };
     let mut result = launch(command)?;
     if !result.status.success() && !cpu_args.is_empty() {
@@ -478,19 +531,28 @@ pub(crate) fn run_inference(
     Ok(result.stdout)
 }
 
-fn streaming_output(command: &mut Command, progress: Progress<'_>) -> std::io::Result<Output> {
+fn streaming_output(command: &mut Command, control: JobControl<'_>) -> io::Result<Output> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     thread::scope(|scope| {
+        let stdout = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
         let stderr = scope.spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut logs = Vec::new();
             let mut line = Vec::new();
             while reader.read_until(b'\n', &mut line)? > 0 {
-                if let Some(percent) = progress_percent(&String::from_utf8_lossy(&line)) {
+                if let Some((progress, percent)) = control.progress.and_then(|progress| {
+                    progress_percent(&String::from_utf8_lossy(&line))
+                        .map(|percent| (progress, percent))
+                }) {
                     progress(percent);
                 } else {
                     logs.extend_from_slice(&line);
@@ -499,11 +561,25 @@ fn streaming_output(command: &mut Command, progress: Progress<'_>) -> std::io::R
             }
             Ok::<_, std::io::Error>(logs)
         });
-        let output = child.wait_with_output();
-        let logs = stderr.join().expect("progress reader")?;
-        output.map(|mut output| {
-            output.stderr = logs;
-            output
+        let status = loop {
+            if control.check().is_err() {
+                let _ = child.kill();
+                break child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(error) => {
+                    let _ = child.kill();
+                    child.wait()?;
+                    break Err(error);
+                }
+            }
+        }?;
+        Ok(Output {
+            status,
+            stdout: stdout.join().expect("stdout reader")?,
+            stderr: stderr.join().expect("stderr reader")?,
         })
     })
 }
@@ -655,12 +731,48 @@ mod tests {
             &mut child,
             "test",
             &[],
-            Some(&|value| {
-                percent.store(value, std::sync::atomic::Ordering::Relaxed);
-            }),
+            JobControl {
+                cancelled: &AtomicBool::new(false),
+                progress: Some(&|value| {
+                    percent.store(value, Ordering::Relaxed);
+                }),
+            },
         )?;
         assert_eq!(stdout, b"result");
         assert_eq!(percent.into_inner(), 92);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_a_running_engine_without_retrying_on_cpu() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let mut child = Command::new("sh");
+        child.args([
+            "-c",
+            "printf 'Metal error\nprogress 25%%\n' >&2; exec sleep 30",
+        ]);
+        let start = std::time::Instant::now();
+        let result = run_inference(
+            &mut child,
+            "test",
+            &["--no-gpu"],
+            JobControl {
+                cancelled: &cancelled,
+                progress: Some(&|percent| {
+                    if percent == 25 {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                }),
+            },
+        );
+        let error = result.expect_err("cancelled engine must fail");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!child.get_args().any(|arg| arg == "--no-gpu"));
         Ok(())
     }
 
@@ -726,7 +838,17 @@ mod tests {
         store.install_models(&pack)?;
         let models = store.models()?.ok_or("model pack was not installed")?;
         let wav = scratch.path().join("preview-source.wav");
-        normalize_audio(Some(engines.join("ffmpeg")), audio.to_str().unwrap(), &wav)?;
+        let cancelled = AtomicBool::new(false);
+        let control = JobControl {
+            cancelled: &cancelled,
+            progress: None,
+        };
+        normalize_audio(
+            Some(engines.join("ffmpeg")),
+            audio.to_str().unwrap(),
+            &wav,
+            control,
+        )?;
         let samples = hound::WavReader::open(wav)?
             .samples::<i16>()
             .take(5 * 16000)
@@ -739,6 +861,7 @@ mod tests {
                 sample_rate: 16000,
                 first_sample: 5 * 16000,
             },
+            control,
         )?;
         assert!(!preview.segments.is_empty());
         assert!(preview
@@ -753,7 +876,7 @@ mod tests {
             &models,
             false,
             PreviewTranscript::default(),
-            &|_| {},
+            control,
         )?;
         let result = store.list()?.remove(0);
         assert_eq!(result.status, "ready");
@@ -786,7 +909,7 @@ mod tests {
                     segments: vec![cached],
                 }],
             },
-            &|_| {},
+            control,
         )?;
         let result = store
             .list()?

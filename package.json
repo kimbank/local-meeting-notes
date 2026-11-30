@@ -7,8 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "bundle:mac": "node scripts/prepare-runtime.mjs --check && tauri build --bundles app",
-    "bundle:mac:offline": "node scripts/bundle-offline.mjs",
+    "bundle:mac": "node scripts/bundle-macos.mjs",
     "prepare:runtime": "node scripts/prepare-runtime.mjs",
     "pack:models": "node scripts/pack-models.mjs"
   },

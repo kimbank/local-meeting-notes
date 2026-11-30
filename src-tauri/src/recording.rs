@@ -122,6 +122,7 @@ enum State {
         id: String,
         stop: Arc<AtomicBool>,
         preview: Preview,
+        preview_worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
         worker: JoinHandle<Result<f64>>,
         started: Instant,
     },
@@ -200,10 +201,36 @@ impl Recorder {
             id,
             stop: Arc::clone(&stop),
             preview: Arc::clone(&preview),
+            preview_worker: None,
             worker,
             started: Instant::now(),
         });
         Ok((stop, preview))
+    }
+
+    pub fn set_preview_worker(&mut self, cancelled: Arc<AtomicBool>, worker: JoinHandle<()>) {
+        if let Some(State::Capturing { preview_worker, .. }) = &mut self.state {
+            *preview_worker = Some((cancelled, worker));
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(State::Capturing {
+            stop,
+            worker,
+            preview_worker,
+            ..
+        }) = self.state.take()
+        {
+            stop.store(true, Ordering::Release);
+            if let Some((cancelled, _)) = &preview_worker {
+                cancelled.store(true, Ordering::Release);
+            }
+            let _ = worker.join();
+            if let Some((_, worker)) = preview_worker {
+                let _ = worker.join();
+            }
+        }
     }
 
     pub fn finish<T>(&mut self, save: impl FnOnce(&str, f64) -> Result<T>) -> Result<(T, Preview)> {
@@ -213,10 +240,15 @@ impl Recorder {
                 stop,
                 worker,
                 preview,
+                preview_worker,
                 ..
             }) => {
                 stop.store(true, Ordering::Release);
-                let duration = worker.join().map_err(|_| "녹음 작업이 중단되었습니다.")??;
+                let captured = worker.join();
+                if let Some((_, worker)) = preview_worker {
+                    let _ = worker.join();
+                }
+                let duration = captured.map_err(|_| "녹음 작업이 중단되었습니다.")??;
                 (id, duration, preview)
             }
             Some(State::Saved {
@@ -458,6 +490,7 @@ mod tests {
             state: Some(State::Capturing {
                 id: id.clone(),
                 preview: Preview::default(),
+                preview_worker: None,
                 stop,
                 worker,
                 started: Instant::now(),
@@ -474,6 +507,55 @@ mod tests {
         assert_eq!(recorder.status().0, "idle");
         assert_eq!(meeting.title, "검증 녹음");
         assert_eq!(hound::WavReader::open(&meeting.original)?.duration(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn joins_capture_and_preview_before_deleting_a_recording() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = crate::store::Store::new(workspace.path().to_path_buf())?;
+        let meeting = store.create_recording("검증 녹음")?;
+        let path = PathBuf::from(&meeting.original);
+        let capture_path = path.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            while !capture_stop.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            fs::write(capture_path, "last audio write")?;
+            Ok(1.0)
+        });
+        let mut recorder = Recorder {
+            state: Some(State::Capturing {
+                id: meeting.id.clone(),
+                stop,
+                preview: Preview::default(),
+                preview_worker: None,
+                worker,
+                started: Instant::now(),
+            }),
+        };
+        let preview_cancelled = Arc::new(AtomicBool::new(false));
+        let preview_stop = Arc::clone(&preview_cancelled);
+        let (stopped, preview_finished) = mpsc::channel();
+        recorder.set_preview_worker(
+            preview_cancelled,
+            thread::spawn(move || {
+                while !preview_stop.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                stopped.send(()).unwrap();
+            }),
+        );
+        assert!(store.delete_meeting(&meeting.id, false).is_err());
+        recorder.cancel();
+        preview_finished.try_recv()?;
+        assert_eq!(fs::read_to_string(&path)?, "last audio write");
+        assert!(recorder.active_id().is_none());
+        store.delete_meeting(&meeting.id, true)?;
+        assert!(!path.exists());
+        assert!(store.list()?.is_empty());
         Ok(())
     }
 

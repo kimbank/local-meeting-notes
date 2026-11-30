@@ -36,8 +36,9 @@ try {
     await writeFile(manifestPath, JSON.stringify({ version: 1, sha256 }, null, 2) + '\n');
     resources[manifestPath] = `offline-models/${folder}/manifest.json`;
   }
-  const config = { productName: `${baseConfig.productName} Offline`, bundle: { resources } };
-  execFileSync('npm', ['run', 'bundle:mac', '--', '--config', JSON.stringify(config)], { cwd: project, stdio: 'inherit' });
+  const options = { cwd: project, stdio: 'inherit' };
+  execFileSync(process.execPath, ['scripts/prepare-runtime.mjs', '--check'], options);
+  execFileSync('npm', ['run', 'tauri', '--', 'build', '--bundles', 'app', '--config', JSON.stringify({ bundle: { resources } })], options);
 } finally {
   await rm(staging, { recursive: true, force: true });
 }

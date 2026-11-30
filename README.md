@@ -12,7 +12,7 @@ Sotes는 Apple Silicon Mac에서 한국어 회의를 녹음하고 전사문을 �
 
 전사문의 시간이나 발언을 누르면 원본 녹음의 해당 위치부터 재생됩니다. 하단에서 재생 위치를 옮기거나 10초씩 앞뒤로 이동할 수 있습니다. 확정 전사와 참여자 분리의 대기 상태 및 진행률은 상세 화면에서 확인할 수 있습니다.
 
-회의 목록에서 제목을 검색할 수 있습니다. 회의 옆 휴지통을 누르고 삭제를 확인하면 앱에 저장된 녹음과 전사문이 삭제됩니다.
+회의 목록에서 제목을 검색할 수 있습니다. 회의 옆 휴지통을 누르고 삭제를 확인하면 해당 회의의 녹음·전사·참여자 분리 작업을 먼저 중단하고, 앱에 저장된 녹음과 전사문을 삭제합니다.
 
 ![두 참여자가 번갈아 말하는 제품 회의 전사문과 원본 재생 컨트롤](docs/images/two-speaker-demo/meeting.png)
 
@@ -77,20 +77,20 @@ npm run pack:models -- /absolute/path/to/speaker-model-pack --speakers
 
 ## macOS 번들 빌드
 
-별도 동적 라이브러리 없이 실행되는 arm64 엔진을 준비합니다. Whisper를 빌드할 때는 `BUILD_SHARED_LIBS=OFF`, `GGML_METAL_EMBED_LIBRARY=ON`을 사용합니다. 다른 Apple Silicon 기기에서 실행할 빌드라면 `GGML_NATIVE=OFF`도 지정합니다. Sherpa는 [공식 릴리스](https://github.com/k2-fsa/sherpa-onnx/releases)의 macOS arm64 정적 빌드를 사용할 수 있습니다. FFmpeg에는 M4A·MP3·WAV 입력과 PCM WAV 출력이 필요합니다.
+빌드 대상은 Apple Silicon과 macOS 15.0 이상입니다. 별도 동적 라이브러리 없이 실행되는 arm64 엔진을 준비합니다. Whisper에는 `CMAKE_OSX_DEPLOYMENT_TARGET=15.0`, `GGML_NATIVE=OFF`, `BUILD_SHARED_LIBS=OFF`, `GGML_METAL=ON`, `GGML_METAL_EMBED_LIBRARY=ON`을 지정합니다. FFmpeg의 컴파일·링크에는 `-mmacosx-version-min=15.0`을 적용하며, M4A·MP3·WAV 입력과 PCM WAV 출력을 활성화합니다. Sherpa는 [공식 릴리스](https://github.com/k2-fsa/sherpa-onnx/releases)의 macOS arm64 정적 빌드를 사용할 수 있습니다. 준비 스크립트는 번들에 선언한 최소 macOS 버전보다 높은 대상을 요구하는 엔진을 거부합니다.
 
 ```sh
 npm run prepare:runtime -- /absolute/path/to/engines
 npm run bundle:mac
 ```
 
-앱은 `src-tauri/target/release/bundle/macos/Sotes.app`에 생성됩니다. 로컬 테스트용으로 모델까지 포함하려면 다음 명령을 실행합니다.
+빌드 명령은 두 모델 팩의 SHA-256을 검증하고, 모델과 실행 엔진을 동봉한 `src-tauri/target/release/bundle/macos/Sotes.app`을 생성합니다. 기본 모델 팩 경로는 `.local/model-pack`과 `.local/speaker-model-pack`입니다. 다른 경로를 쓸 때는 다음과 같이 지정합니다.
 
 ```sh
-npm run bundle:mac:offline -- /absolute/path/to/model-pack /absolute/path/to/speaker-model-pack
+npm run bundle:mac -- /absolute/path/to/model-pack /absolute/path/to/speaker-model-pack
 ```
 
-오프라인 빌드는 SHA-256을 검증한 모델 팩을 `Sotes Offline.app`의 리소스에 넣습니다. 앱은 직접 설치한 팩을 우선 사용합니다. 소스 저장소에서는 빌드 산출물, 실행 엔진과 모델 가중치를 제외합니다.
+기존에 사용자가 설치한 팩이 있으면 앱이 그 팩을 우선 사용합니다. 소스 저장소에서는 빌드 산출물, 실행 엔진과 모델 가중치를 제외합니다.
 
 설치본을 지인에게 공유할 때도 함께 전달하는 엔진과 모델의 라이선스 조건이 적용됩니다. 공유할 파일에 필요한 라이선스 전문, 저작권 고지, FFmpeg 소스 제공 방법은 [제3자 고지](THIRD_PARTY_NOTICES.md#설치본을-공유할-때)를 확인하세요.
 

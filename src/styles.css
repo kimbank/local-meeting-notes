@@ -114,7 +114,6 @@ svg { flex: none; }
 .delete-dialog p { margin-bottom: 16px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 
 .content-shell { min-height: 0; flex: 1; display: flex; flex-direction: column; background: var(--canvas); }
-.processing-queue-notice { margin: 0; padding: 8px 14px; text-align: center; font-size: 12px; color: var(--primary-ink); background: var(--quiet); border-bottom: 1px solid var(--line); }
 .setup { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 18px var(--gutter) 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 .setup > div { flex: 1 1 185px; min-width: 0; }
 .setup h2 { margin-bottom: 3px; font-size: 13px; font-weight: 650; }

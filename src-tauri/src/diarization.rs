@@ -1,5 +1,5 @@
 use crate::{
-    pipeline::{command, engine, normalize_audio, run_inference, Progress},
+    pipeline::{command, engine, normalize_audio, run_inference, JobControl},
     store::{default_speaker_name, Meeting, Segment, SpeakerLabels, SpeakerModels, Store},
     Result,
 };
@@ -31,15 +31,18 @@ pub fn run(
     meeting: &Meeting,
     models: &SpeakerModels,
     expected: Option<u16>,
-    progress: Progress<'_>,
+    control: JobControl<'_>,
 ) -> Result<()> {
-    store.set_speaker_status(&meeting.id, "running", None)?;
+    if !store.begin_speaker_analysis(&meeting.id)? {
+        return Ok(());
+    }
     let work = tempfile::tempdir()?;
     let wav = work.path().join("audio.wav");
-    normalize_audio(engine(app, "ffmpeg"), &meeting.original, &wav)?;
-    let turns = analyze(engine(app, ENGINE), &wav, models, expected, progress)?;
+    normalize_audio(engine(app, "ffmpeg"), &meeting.original, &wav, control)?;
+    let turns = analyze(engine(app, ENGINE), &wav, models, expected, control)?;
     let mut labels = map_labels(&turns, &meeting.segments);
     labels.assign_remaining_segments(&meeting.segments)?;
+    control.check()?;
     store.save_speakers(&meeting.id, &labels)
 }
 
@@ -48,7 +51,7 @@ fn analyze(
     wav: &Path,
     models: &SpeakerModels,
     expected: Option<u16>,
-    progress: Progress<'_>,
+    control: JobControl<'_>,
 ) -> Result<Vec<Turn>> {
     let mut sherpa = command(executable, ENGINE)?;
     let mut segmentation = OsString::from("--segmentation.pyannote-model=");
@@ -70,7 +73,7 @@ fn analyze(
             "--clustering.cluster-threshold={AUTO_CLUSTER_THRESHOLD}"
         ))
         .arg(wav);
-    let bytes = run_inference(&mut sherpa, "참여자 분리", &[], Some(progress))?;
+    let bytes = run_inference(&mut sherpa, "참여자 분리", &[], control)?;
     let turns = parse_output(std::str::from_utf8(&bytes)?)?;
     if expected.is_none() {
         validate_automatic_count(&turns)?;
@@ -323,7 +326,12 @@ mod tests {
             embedding: folder.join("embedding.onnx"),
         };
         for expected in [None, Some(2)] {
-            let turns = analyze(Some(executable.clone()), &audio, &models, expected, &|_| {})?;
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let control = JobControl {
+                cancelled: &cancelled,
+                progress: Some(&|_| {}),
+            };
+            let turns = analyze(Some(executable.clone()), &audio, &models, expected, control)?;
             let count = turns
                 .iter()
                 .map(|item| item.speaker)

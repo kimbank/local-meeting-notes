@@ -16,5 +16,11 @@
       "assetProtocol": { "enable": true, "scope": ["$APPDATA/meetings/*/original.*"] }
     }
   },
-  "bundle": { "active": true, "targets": ["app"], "resources": ["runtime/ffmpeg", "runtime/whisper-cli", "runtime/sherpa-onnx-offline-speaker-diarization"], "icon": ["icons/icon.png", "icons/icon.icns"] }
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "macOS": { "minimumSystemVersion": "15.0" },
+    "resources": ["runtime/ffmpeg", "runtime/whisper-cli", "runtime/sherpa-onnx-offline-speaker-diarization"],
+    "icon": ["icons/icon.png", "icons/icon.icns"]
+  }
 }
