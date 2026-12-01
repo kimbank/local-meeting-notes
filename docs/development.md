@@ -1,59 +1,64 @@
-# 개발 및 macOS 빌드
+# 개발 및 TUI 빌드 안내
 
-Apple Silicon Mac, Node.js 22, Rust stable, Xcode Command Line Tools가 필요합니다. 저장소 루트에서 npm 의존성을 설치합니다.
+Apple Silicon Mac(또는 Linux/macOS 환경)과 Rust stable(Cargo)이 필요합니다.
 
-```sh
-npm ci
-```
-
-## 실행 엔진 준비
-
-아래 macOS arm64 실행 파일 세 개를 한 폴더에 준비합니다.
-
-- `ffmpeg`
-- `whisper-cli`
-- `sherpa-onnx-offline-speaker-diarization`
-
-macOS 15.0 대상 번들에는 시스템 라이브러리만 사용하는 arm64 엔진이 필요합니다. Whisper에는 `CMAKE_OSX_DEPLOYMENT_TARGET=15.0`, `GGML_NATIVE=OFF`, `BUILD_SHARED_LIBS=OFF`, `GGML_METAL=ON`, `GGML_METAL_EMBED_LIBRARY=ON`을 지정합니다. FFmpeg의 컴파일·링크에는 `-mmacosx-version-min=15.0`을 적용하고 M4A·MP3·WAV 입력과 PCM WAV 출력을 활성화합니다. Sherpa는 공식 릴리스의 macOS arm64 정적 빌드를 사용할 수 있습니다. [Sherpa ONNX 공식 릴리스](https://github.com/k2-fsa/sherpa-onnx/releases)
-
-준비한 엔진 폴더의 절대 경로를 지정합니다. 이 명령은 엔진의 아키텍처, 최소 macOS 버전, 동적 라이브러리 의존성을 확인해 `src-tauri/runtime/`에 복사합니다.
+## 빌드 및 테스트
 
 ```sh
-npm run prepare:runtime -- "/absolute/path/to/engines"
+cargo test
+cargo build --release
 ```
 
-## 모델 팩 준비
+릴리스 바이너리는 `target/release/sotes`에 생성됩니다. `.app` 번들이나 macOS 코드 서명(`codesign`)이 필요하지 않습니다.
 
-- **전사.** `.local/model-pack/`에 `ggml-large-v3-turbo-q5_0.bin`을 저장합니다. [Whisper Large V3 Turbo Q5_0](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo-q5_0.bin)
-- **참여자 분리.** `.local/speaker-model-pack/`에 두 ONNX 파일을 저장합니다. `sherpa-onnx-pyannote-segmentation-3-0.tar.bz2`의 `model.onnx`는 `segmentation.onnx`로, ERes2Net Base 변환본은 `embedding.onnx`로 저장합니다. [Sherpa segmentation 3.0 릴리스](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models) · [ERes2Net Base 변환본](https://huggingface.co/csukuangfj/speaker-embedding-models/blob/main/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)
+## 실행 엔진 및 모델 준비
 
-각 모델 폴더에 SHA-256 체크섬이 담긴 `manifest.json`을 생성합니다.
+### 1. Nix / Homebrew로 엔진 준비 (권장)
 
-```sh
-npm run pack:models -- .local/model-pack
-npm run pack:models -- .local/speaker-model-pack --speakers
+`sotes`는 `$PATH` 및 macOS 기본 경로(`/opt/homebrew/bin`, `/run/current-system/sw/bin`, `~/.nix-profile/bin`, `~/.local/bin`)에서 다음 실행 파일을 자동으로 찾습니다.
+
+- `ffmpeg` (필수)
+- `whisper-cli` (`whisper-cpp` 패키지, 필수)
+- `sherpa-onnx-offline-speaker-diarization` (`sherpa-onnx` 패키지, 화자 분리 선택)
+
+Nix(`home.packages` / `environment.systemPackages`) 예시:
+
+```nix
+with pkgs; [
+  ffmpeg
+  whisper-cpp
+  sherpa-onnx
+]
 ```
 
-## 개발 모드 실행
+### 2. 모델 파일 준비 (복사 없는 직접 경로 지정 또는 자동 다운로드)
 
-```sh
-MEETING_ENGINE_DIR="$PWD/src-tauri/runtime" npm run tauri -- dev
-```
+별도의 `manifest.json`이나 체크섬 패키징 없이 `.bin` / `.onnx` 모델 파일을 그대로 사용합니다.
 
-개발 모드에서 모델이 필요하다는 안내가 나오면, 전사 모델은 첫 화면의 **모델 팩 선택**, 참여자 분리 모델은 **설정 → 참여자 분리 모델 → 참여자 모델 팩 선택**에서 준비한 폴더를 엽니다.
+1. **기본 경로 자동 다운로드**:
+   ```sh
+   sotes setup --models --speakers
+   ```
+   기본 데이터 폴더(`~/.local/share/sotes/models/`)에 다음 파일을 바로 내려받습니다.
+   - `ggml-large-v3-turbo-q5_0.bin`
+   - `segmentation.onnx`
+   - `embedding.onnx`
 
-프런트엔드와 Rust는 각각 `npm run build`, `cargo test --manifest-path src-tauri/Cargo.toml`로 확인할 수 있습니다.
+2. **원하는 경로의 모델 직접 지정 (`~/.config/sotes/config.toml`)**:
+   이미 다른 곳에 받아둔 모델(또는 다른 양자화/크기의 Whisper `.bin` 모델)이 있다면 파일 복사 없이 경로만 지정합니다. TUI 실행 중 `[m]` 또는 `[S]` 설정 화면에서도 바로 선택할 수 있습니다.
+   ```toml
+   language = "ko" # "auto", "en", "ja" 등 변경 가능
 
-## macOS 번들 빌드
+   [models]
+   whisper = "~/Models/ggml-large-v3-turbo-q5_0.bin"
+   segmentation = "~/Models/segmentation.onnx"
+   embedding = "~/Models/embedding.onnx"
+   ```
 
-```sh
-npm run bundle:mac
-```
+Home Manager(`xdg.configFile."sotes/config.toml"`)처럼 설정 파일이 읽기 전용 심볼릭 링크로 관리되는 경우에도 `sotes`는 링크를 덮어쓰지 않고 안전하게 동작합니다.
 
-`bundle:mac`은 두 모델 팩의 SHA-256을 검증하고, 엔진과 모델을 동봉한 `src-tauri/target/release/bundle/macos/Sotes.app`을 생성합니다. 기본 모델 팩 경로는 `.local/model-pack`과 `.local/speaker-model-pack`입니다. 다른 경로를 쓸 때는 다음과 같이 지정합니다.
+## 주요 환경 변수 및 플래그
 
-```sh
-npm run bundle:mac -- "/absolute/path/to/model-pack" "/absolute/path/to/speaker-model-pack"
-```
-
-기존에 사용자가 설치한 팩이 있으면 앱이 그 팩을 우선 사용합니다. 소스 저장소에서는 빌드 산출물, 실행 엔진과 모델 가중치를 제외합니다.
+- `SOTES_CONFIG` / `--config <FILE>`: 설정 파일 경로 재정의 (기본 `~/.config/sotes/config.toml`)
+- `SOTES_DATA_DIR` / `--data-dir <DIR>`: SQLite 및 녹음 저장 폴더 재정의 (기본 `~/.local/share/sotes`)
+- `SOTES_LANGUAGE` / `-l, --language <LANG>`: 전사 언어 재정의 (`ko`, `en`, `ja`, `zh`, `auto` 등)

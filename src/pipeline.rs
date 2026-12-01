@@ -1,4 +1,5 @@
 use crate::{
+    config::RuntimeConfig,
     recording::{PreviewChunk, PreviewPart, PreviewTranscript},
     store::{Meeting, Models, Segment, Store},
     Result,
@@ -13,8 +14,8 @@ use std::{
     thread,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
 
+#[cfg(test)]
 const ENGINES: [&str; 2] = ["ffmpeg", "whisper-cli"];
 const FINAL_TRANSCRIPT_ARGS: &[&str] = &["--max-context", "0"];
 const REPEATED_FILLER_CONTEXT: f64 = 2.0;
@@ -38,66 +39,35 @@ impl JobControl<'_> {
     }
 }
 
-pub(crate) fn engine(app: &AppHandle, name: &str) -> Option<PathBuf> {
-    let bundled = app
-        .path()
-        .resource_dir()
-        .ok()
-        .map(|dir| dir.join("runtime").join(name));
-    let executable = app.path().executable_dir().ok().map(|dir| dir.join(name));
-    let mut paths = bundled.into_iter().chain(executable);
-    paths.find(|path| path.is_file()).or_else(|| {
-        if !cfg!(debug_assertions) {
-            return None;
-        }
-        let configured =
-            std::env::var_os("MEETING_ENGINE_DIR").map(|dir| PathBuf::from(dir).join(name));
-        let path = std::env::var_os("PATH");
-        configured
-            .into_iter()
-            .chain(
-                path.as_ref()
-                    .into_iter()
-                    .flat_map(std::env::split_paths)
-                    .map(|dir| dir.join(name)),
-            )
-            .find(|path| path.is_file())
-    })
-}
-
-pub fn missing_engines(app: &AppHandle) -> Vec<String> {
-    ENGINES
-        .into_iter()
-        .filter(|name| engine(app, name).is_none())
-        .map(str::to_owned)
-        .collect()
-}
-
 pub fn run(
-    app: &AppHandle,
+    cfg: &RuntimeConfig,
     store: &Store,
     meeting: &Meeting,
     models: &Models,
+    language: &str,
     auto_separate: bool,
     preview: PreviewTranscript,
     control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
     process(
-        |name| engine(app, name),
+        |name| cfg.engine(name),
         store,
         meeting,
         models,
+        language,
         auto_separate,
         preview,
         control,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process(
     engine_path: impl Fn(&str) -> Option<PathBuf>,
     store: &Store,
     meeting: &Meeting,
     models: &Models,
+    language: &str,
     auto_separate: bool,
     preview: PreviewTranscript,
     control: JobControl<'_>,
@@ -123,7 +93,9 @@ fn process(
     let mut audio = hound::WavReader::open(&wav)?;
     let rate = f64::from(audio.spec().sample_rate);
     let duration = f64::from(audio.duration()) / rate;
-    let reused = if preview.model.as_ref() == Some(&models.whisper) {
+    let reused = if preview.model.as_ref() == Some(&models.whisper)
+        && preview.language.as_deref() == Some(language)
+    {
         merge_preview(preview.parts, duration, |start, end| {
             control.check()?;
             let first = (start * rate).round() as u32;
@@ -137,6 +109,7 @@ fn process(
             transcribe_wav(
                 executable.clone(),
                 models,
+                language,
                 &gap,
                 &output,
                 JobControl {
@@ -163,6 +136,7 @@ fn process(
         None => transcribe_wav(
             executable.clone(),
             models,
+            language,
             &wav,
             &work.path().join("transcript"),
             control,
@@ -178,6 +152,7 @@ fn process(
         transcribe_wav(
             executable.clone(),
             models,
+            language,
             &clip,
             &output,
             JobControl {
@@ -360,6 +335,7 @@ fn merge_preview(
 pub fn transcribe_preview(
     engine_path: impl Fn(&str) -> Option<PathBuf>,
     models: &Models,
+    language: &str,
     chunk: PreviewChunk,
     control: JobControl<'_>,
 ) -> Result<PreviewPart> {
@@ -399,6 +375,7 @@ pub fn transcribe_preview(
     let mut segments = transcribe_wav(
         engine_path("whisper-cli"),
         models,
+        language,
         &wav,
         &work.path().join("transcript"),
         control,
@@ -417,6 +394,7 @@ pub fn transcribe_preview(
 fn transcribe_wav(
     executable: Option<PathBuf>,
     models: &Models,
+    language: &str,
     wav: &Path,
     output: &Path,
     control: JobControl<'_>,
@@ -431,13 +409,13 @@ fn transcribe_wav(
         .arg(&models.whisper)
         .arg("-f")
         .arg(wav)
-        .args(["-l", "ko", "-oj", "-of"])
+        .args(["-l", language, "-oj", "-of"])
         .arg(output)
         .args(FINAL_TRANSCRIPT_ARGS);
     if control.progress.is_some() {
         whisper.arg("--print-progress");
     }
-    run_inference(&mut whisper, "한국어 전사", &["--no-gpu"], control)?;
+    run_inference(&mut whisper, "음성 전사", &["--no-gpu"], control)?;
     read_transcript(&output.with_extension("json"), duration)
 }
 
@@ -835,8 +813,14 @@ mod tests {
         let pack = PathBuf::from(std::env::var("MEETING_TEST_MODEL_PACK")?);
         let audio = PathBuf::from(std::env::var("MEETING_TEST_AUDIO")?);
         let engines = PathBuf::from(std::env::var("MEETING_ENGINE_DIR")?);
-        store.install_models(&pack)?;
-        let models = store.models()?.ok_or("model pack was not installed")?;
+        let whisper_path = if pack.is_file() {
+            pack
+        } else {
+            pack.join(crate::store::WHISPER)
+        };
+        let models = Models {
+            whisper: whisper_path,
+        };
         let wav = scratch.path().join("preview-source.wav");
         let cancelled = AtomicBool::new(false);
         let control = JobControl {
@@ -856,6 +840,7 @@ mod tests {
         let preview = transcribe_preview(
             |name| Some(engines.join(name)),
             &models,
+            "ko",
             PreviewChunk {
                 samples,
                 sample_rate: 16000,
@@ -874,6 +859,7 @@ mod tests {
             &store,
             &meeting,
             &models,
+            "ko",
             false,
             PreviewTranscript::default(),
             control,
@@ -900,9 +886,11 @@ mod tests {
             &store,
             &meeting,
             &models,
+            "ko",
             false,
             PreviewTranscript {
                 model: Some(models.whisper.clone()),
+                language: Some("ko".into()),
                 parts: vec![PreviewPart {
                     start: 0.0,
                     end: 5.0,

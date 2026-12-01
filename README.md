@@ -1,75 +1,103 @@
-# Sotes
+# Sotes TUI (`sotes`)
 
-Sotes는 Apple Silicon Mac에서 한국어 회의를 녹음하고 전사문을 만드는 오프라인 데스크톱 앱입니다. 녹음, 전사문, 참여자 이름, 메모는 기기에 저장됩니다.
+Sotes는 터미널에서 회의를 녹음하거나 오디오 파일을 가져와 오프라인으로 음성 전사(`whisper.cpp`) 및 화자 분리(`sherpa-onnx`)를 수행하는 Rust TUI 애플리케이션입니다. Tauri 데스크톱 번들(`.app`)이나 macOS 코드 서명 없이 단일 바이너리(`sotes`)로 동작합니다.
 
-## macOS에서 직접 빌드하기
+## 경로 및 설정 규칙 (XDG)
 
-Sotes는 소스로 제공됩니다. Apple Silicon Mac에서 저장소를 클론하고 직접 빌드해 사용합니다. 최소 빌드 대상은 macOS 15.0입니다.
+Rust CLI/TUI 생태계 관례에 맞춰 **정적 설정(`config.toml`)** 과 **런타임 데이터(`meetings.sqlite`·녹음본)** 를 분리합니다.
 
-```sh
-git clone https://github.com/semnil5202/local-meeting-notes.git
-cd local-meeting-notes
+- **설정 파일**: `$XDG_CONFIG_HOME/sotes/config.toml` (기본값 `~/.config/sotes/config.toml`)
+- **데이터 폴더**: `$XDG_DATA_HOME/sotes` (기본값 `~/.local/share/sotes`)
+- **모델 참조**: `config.toml`의 `[models]`에 파일 경로를 지정하면 **복사나 별도 `manifest.json` 포장 없이 해당 경로의 모델 파일을 직접 참조**합니다. 생략하면 `<data_dir>/models/` 아래 기본 파일명을 탐색합니다.
+
+### `~/.config/sotes/config.toml` 예시
+
+`sotes config --init`으로 기본 템플릿을 생성할 수 있습니다.
+
+```toml
+# 전사 언어 ("ko", "en", "ja", "zh", "auto" 등 whisper-cli -l 코드)
+language = "ko"
+
+# 테마 색상 (red, orange, yellow, green, teal, blue, indigo, purple, pink)
+accent = "red"
+
+# 회의 녹음·SQLite 저장 경로 (생략 시 ~/.local/share/sotes)
+# data_dir = "~/.local/share/sotes"
+
+[engines]
+# 생략 시 PATH 및 Homebrew/Nix 경로에서 자동 탐색
+# ffmpeg = "ffmpeg"
+# whisper = "whisper-cli"
+# sherpa = "sherpa-onnx-offline-speaker-diarization"
+
+[models]
+# 로컬에 이미 받은 모델 파일을 복사 없이 직접 참조
+# whisper = "~/Models/ggml-large-v3-turbo-q5_0.bin"
+# segmentation = "~/Models/segmentation.onnx"
+# embedding = "~/Models/embedding.onnx"
 ```
 
-[개발 및 macOS 빌드 안내](docs/development.md)에 따라 의존성, 실행 엔진, 모델 팩을 준비한 뒤 저장소 루트에서 빌드합니다.
+## 빌드 및 실행
+
+자세한 엔진·모델 준비 방법은 [개발 및 빌드 안내](docs/development.md)를 참고하세요.
 
 ```sh
-npm run bundle:mac
+cargo build --release
+ln -sf "$PWD/target/release/sotes" ~/.local/bin/sotes
 ```
-
-생성된 앱에는 전사·참여자 분리 모델과 실행 엔진이 들어 있습니다. 빌드한 Mac에서 실행하려면 앱에 로컬 서명을 적용하고 엽니다.
 
 ```sh
-sotes_app="src-tauri/target/release/bundle/macos/Sotes.app"
-codesign --force --sign - "$sotes_app"
-codesign --verify --deep --strict "$sotes_app"
-open "$sotes_app"
+sotes config --init   # (선택) ~/.config/sotes/config.toml 템플릿 생성
+sotes doctor          # 설정·엔진·모델 경로 점검
+sotes setup           # (선택) 누락된 기본 모델을 ~/.local/share/sotes/models/ 에 다운로드
+sotes                 # 대화형 TUI 실행
 ```
 
-앱을 계속 쓸 경우 `Sotes.app`을 **응용 프로그램** 폴더로 옮겨도 됩니다. 첫 녹음 시 마이크 접근을 허용합니다.
+첫 녹음 시 macOS **시스템 설정 → 개인정보 보호 및 보안 → 마이크**에서 현재 사용 중인 터미널 앱(Ghostty, WezTerm, iTerm2, Terminal 등)의 마이크 권한을 허용해 주세요.
 
-## 주요 기능
+## 주요 단축키
 
-아래 화면은 김하늘과 이도윤이 번갈아 말하는 **제품 회의 예제**입니다. 합성 음성으로 만든 녹음을 Sotes에서 처리한 뒤, 예제 대본에 맞춰 전사문과 참여자 배정을 정리했습니다.
+### 탐색 및 목록
+- `Tab` / `h` / `l`: 회의 목록 ↔ 전사문 상세 이동
+- `j` / `k` 또는 `↑` / `↓`: 항목·발언 이동 (마우스 클릭·휠 지원)
+- `/`: 회의 제목 검색 (`Esc`로 종료)
+- `?`: 전체 단축키 도움말
 
-### 녹음, 전사, 재생
+### 녹음 · 가져오기 · 삭제
+- `r` / `N`: 마이크 녹음 시작·종료 / 제목 지정 녹음
+- `i`: M4A, MP3, WAV 파일 가져오기 (터미널 창으로 드래그앤드롭 가능)
+- `d`: 선택한 회의 삭제
+- `R` / `P` / `a`: 전사 재시도·시작 / 참여자 분리 재시도
 
-왼쪽 아래의 **녹음 시작**을 누르면 회의 목록에 새 항목이 생기고 실시간 전사가 시간과 함께 표시됩니다. 녹음을 종료하면 같은 항목에 확정 전사와 참여자 분리 결과가 붙습니다. **녹음 가져오기**에서는 M4A, MP3, WAV 파일을 열 수 있습니다.
+### 재생 · 참여자 변경 · 편집 · 메모 · 복사 · 설정
+- `Enter` / `Space`: 선택한 발언 위치부터 재생 / 재생·일시정지
+- `,` / `.` 또는 `←` / `→`: 10초 뒤로 / 10초 앞으로 이동
+- `p`: 참여자 변경 (`이 구간만` · `이 구간부터` · `전체 구간`, `[r]` 이름 수정, `[a]` 추가)
+- `e` / `t` / `n`: 전사문·제목 편집 / 제목 수정 / 회의 메모 (`Ctrl+P` 하단 고정)
+- `c` / `y` / `Y`: 전사문 복사 / 요약용 프롬프트+전사문 복사 / 원본 오디오 파일 복사
+- `S`: 설정 (테마 색상, **전사 언어**, 요약 프롬프트, 모델 파일 경로 지정)
+- `m` / `D`: Whisper 모델 파일(`.bin`) 직접 선택 / 기본 모델 자동 다운로드
 
-전사문의 시간이나 발언을 누르면 원본 녹음의 해당 위치부터 재생됩니다. 하단에서 재생 위치를 옮기거나 10초씩 앞뒤로 이동할 수 있습니다. 상세 화면의 날짜 옆에서 확정 전사와 참여자 분리의 대기 상태 및 진행률을 확인하고, 실패 시 **다시 시도**를 누를 수 있습니다.
+## CLI 사용법
 
-회의 목록에서 제목을 검색할 수 있습니다. 회의 옆 휴지통을 누르고 삭제를 확인하면 해당 회의의 녹음·전사·참여자 분리 작업을 먼저 중단하고, 앱에 저장된 녹음과 전사문을 삭제합니다.
+```sh
+sotes [OPTIONS] [COMMAND]
 
-![두 참여자가 번갈아 말하는 제품 회의 전사문과 원본 재생 컨트롤](docs/images/two-speaker-demo/meeting.png)
+Options:
+  -c, --config <FILE>     설정 파일 경로 [env: SOTES_CONFIG]
+      --data-dir <DIR>    데이터/SQLite 저장 폴더 [env: SOTES_DATA_DIR]
+  -l, --language <LANG>   전사 언어 재정의 (ko, en, ja, zh, auto 등) [env: SOTES_LANGUAGE]
+  -h, --help              도움말 출력
+  -V, --version           버전 출력
 
-### 참여자 변경
-
-확정 전사 뒤에 발언을 참여자별로 자동 분리합니다. 전사에서 참여자 이름이나 이어지는 발언 옆 화살표를 눌러 배정을 바꿀 수 있습니다. 이름이나 연필 위에 마우스를 올리면 행 전체가 강조됩니다. 선택된 참여자는 테마 색상의 배경으로 표시되고, 연필을 누르면 이름을 수정할 수 있습니다.
-
-새 참여자는 목록 아래 원형 **+**가 있는 **직접 추가**에서 입력합니다. 입력칸은 참여자 이름과 같은 열에 열립니다. **이 구간만**, **이 구간부터**, **전체 구간** 중 하나를 선택하고 **변경**을 누르면 선택한 범위에 배정됩니다.
-
-![기존 참여자 두 명, 새 이름 입력칸, 변경 범위가 표시된 참여자 변경 창](docs/images/two-speaker-demo/speaker-add.png)
-
-### 전사문과 회의 제목 편집
-
-회의 제목 오른쪽의 연필을 누르면 제목과 전사문을 수정할 수 있습니다. 보기 화면에서 타임스탬프 하나로 묶인 발언마다 입력칸 하나가 열립니다.
-
-![회의 제목과 타임스탬프별 전사문을 편집하는 화면](docs/images/two-speaker-demo/transcript-edit.png)
-
-### 회의 메모
-
-제목 오른쪽의 메모 아이콘으로 일반 텍스트를 적을 수 있습니다. **×**로 저장하고 닫을 수 있고, 핀을 켜면 전사문을 클릭해도 메모 창이 열린 상태로 유지됩니다. 모서리를 드래그해 창 크기를 바꿀 수 있습니다.
-
-![가상의 회의 후속 작업을 적은 메모 창](docs/images/two-speaker-demo/note.png)
-
-### 복사와 설정
-
-상단에서 **녹음 파일 복사**, **전사문 복사**, **요약용 복사**를 사용할 수 있습니다. 요약용 복사는 요약 지시문과 현재 회의의 전사문을 클립보드에 담습니다. 원하는 도구에 붙여넣어 요약할 수 있습니다. 설정에서는 요약 지시문과 9가지 테마 색상을 바꿀 수 있습니다.
-
-`⌘+`와 `⌘-`로 화면을 확대·축소하고 `⌘0`으로 100%로 돌아갑니다.
-
-![아홉 가지 테마 색상과 요약 프롬프트 편집기가 표시된 설정 화면](docs/images/two-speaker-demo/settings.png)
+Commands:
+  doctor                  설정·엔진·모델 상태 점검
+  config [--path|--init]  현재 유효 설정 출력 / 설정 경로 확인 / 기본 config.toml 생성
+  setup [--engines|--models|--speakers]
+                          누락된 엔진·기본 모델 자동 다운로드
+  import <PATH> [--wait]  오디오 파일 가져오기 (--wait: 전사 완료까지 대기 후 출력)
+```
 
 ## 라이선스
 
-Sotes의 소스 코드와 자체 제작 아이콘은 [MIT 라이선스](LICENSE)를 따릅니다. 엔진, 모델 가중치, 오픈소스 의존성의 출처와 라이선스는 [제3자 고지](THIRD_PARTY_NOTICES.md)에 정리했습니다.
+소스 코드는 [MIT 라이선스](LICENSE)를 따릅니다. 엔진, 모델 가중치, 오픈소스 의존성의 출처와 라이선스는 [제3자 고지](THIRD_PARTY_NOTICES.md)에 정리했습니다.

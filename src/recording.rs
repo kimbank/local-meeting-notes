@@ -112,6 +112,7 @@ pub struct PreviewPart {
 #[derive(Default)]
 pub struct PreviewTranscript {
     pub model: Option<PathBuf>,
+    pub language: Option<String>,
     pub parts: Vec<PreviewPart>,
 }
 
@@ -648,7 +649,7 @@ pub fn authorize_microphone() -> Result<()> {
             return Ok(());
         }
     }
-    Err("마이크 접근이 허용되지 않았습니다. 시스템 설정 → 개인정보 보호 및 보안 → 마이크에서 회의록 앱을 허용해 주세요.".into())
+    Err("마이크 접근이 허용되지 않았습니다. 시스템 설정 → 개인정보 보호 및 보안 → 마이크에서 현재 터미널 앱을 허용해 주세요.".into())
 }
 
 #[cfg(not(target_os = "macos"))]
