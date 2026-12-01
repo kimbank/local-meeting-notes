@@ -30,7 +30,6 @@ pub fn run(
     store: &Store,
     meeting: &Meeting,
     models: &SpeakerModels,
-    expected: Option<u16>,
     control: JobControl<'_>,
 ) -> Result<()> {
     if !store.begin_speaker_analysis(&meeting.id)? {
@@ -39,7 +38,7 @@ pub fn run(
     let work = tempfile::tempdir()?;
     let wav = work.path().join("audio.wav");
     normalize_audio(engine(app, "ffmpeg"), &meeting.original, &wav, control)?;
-    let turns = analyze(engine(app, ENGINE), &wav, models, expected, control)?;
+    let turns = analyze(engine(app, ENGINE), &wav, models, control)?;
     let mut labels = map_labels(&turns, &meeting.segments);
     labels.assign_remaining_segments(&meeting.segments)?;
     control.check()?;
@@ -50,7 +49,6 @@ fn analyze(
     executable: Option<PathBuf>,
     wav: &Path,
     models: &SpeakerModels,
-    expected: Option<u16>,
     control: JobControl<'_>,
 ) -> Result<Vec<Turn>> {
     let mut sherpa = command(executable, ENGINE)?;
@@ -65,19 +63,14 @@ fn analyze(
         .arg(embedding)
         .arg(format!("--segmentation.num-threads={threads}"))
         .arg(format!("--embedding.num-threads={threads}"))
-        .arg(format!(
-            "--clustering.num-clusters={}",
-            expected.map(i32::from).unwrap_or(-1)
-        ))
+        .arg("--clustering.num-clusters=-1")
         .arg(format!(
             "--clustering.cluster-threshold={AUTO_CLUSTER_THRESHOLD}"
         ))
         .arg(wav);
     let bytes = run_inference(&mut sherpa, "참여자 분리", &[], control)?;
     let turns = parse_output(std::str::from_utf8(&bytes)?)?;
-    if expected.is_none() {
-        validate_automatic_count(&turns)?;
-    }
+    validate_automatic_count(&turns)?;
     Ok(turns)
 }
 
@@ -89,7 +82,7 @@ fn validate_automatic_count(turns: &[Turn]) -> Result<()> {
         .len();
     if count > MAX_AUTO_SPEAKERS {
         return Err(format!(
-            "자동 감지에서 참여자를 {count}명으로 분류했습니다. 참여 인원을 지정해 다시 분리해 주세요."
+            "자동 감지에서 참여자를 {count}명으로 분류해 지원 한도({MAX_AUTO_SPEAKERS}명)를 넘었습니다."
         )
         .into());
     }
@@ -317,7 +310,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires Sherpa, an installed speaker model pack and a two-speaker WAV fixture"]
-    fn separates_real_audio_in_auto_and_manual_modes() -> Result<()> {
+    fn separates_real_audio_by_automatic_detection() -> Result<()> {
         let folder = PathBuf::from(std::env::var("MEETING_TEST_SPEAKER_PACK")?);
         let executable = PathBuf::from(std::env::var("MEETING_ENGINE_DIR")?).join(ENGINE);
         let audio = PathBuf::from(std::env::var("MEETING_TEST_TWO_SPEAKERS")?);
@@ -325,24 +318,18 @@ mod tests {
             segmentation: folder.join("segmentation.onnx"),
             embedding: folder.join("embedding.onnx"),
         };
-        for expected in [None, Some(2)] {
-            let cancelled = std::sync::atomic::AtomicBool::new(false);
-            let control = JobControl {
-                cancelled: &cancelled,
-                progress: Some(&|_| {}),
-            };
-            let turns = analyze(Some(executable.clone()), &audio, &models, expected, control)?;
-            let count = turns
-                .iter()
-                .map(|item| item.speaker)
-                .collect::<std::collections::HashSet<_>>()
-                .len();
-            println!(
-                "Speaker mode {expected:?}: {count} speakers, {} turns",
-                turns.len()
-            );
-            assert_eq!(count, 2);
-        }
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let control = JobControl {
+            cancelled: &cancelled,
+            progress: Some(&|_| {}),
+        };
+        let turns = analyze(Some(executable), &audio, &models, control)?;
+        let count = turns
+            .iter()
+            .map(|item| item.speaker)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        assert_eq!(count, 2);
         Ok(())
     }
 }

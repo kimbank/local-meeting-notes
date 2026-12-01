@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 const SELECT: &str =
     "SELECT id, title, created_at, original, duration, meetings.status, meetings.error, segments,
-    speaker_runs.status, speaker_runs.error, speaker_runs.expected, speaker_runs.labels, meetings.note
+    speaker_runs.status, speaker_runs.error, speaker_runs.labels, meetings.note
     FROM meetings LEFT JOIN speaker_runs ON speaker_runs.meeting_id=meetings.id";
 const WHISPER: &str = "ggml-large-v3-turbo-q5_0.bin";
 const SEGMENTATION: &str = "segmentation.onnx";
@@ -38,7 +38,8 @@ pub struct Meeting {
 pub struct Diarization {
     pub status: Option<String>,
     pub error: Option<String>,
-    pub expected: Option<u16>,
+    #[serde(rename = "needsReview")]
+    pub needs_review: bool,
     pub labels: SpeakerLabels,
 }
 
@@ -176,12 +177,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS meetings (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL,
                 original TEXT NOT NULL, duration REAL NOT NULL DEFAULT 0, status TEXT NOT NULL,
-                error TEXT, segments TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '[]'
+                error TEXT, segments TEXT NOT NULL DEFAULT '[]'
              );
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS pending_audio_deletes (id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS speaker_runs (
-                meeting_id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT, expected INTEGER,
+                meeting_id TEXT PRIMARY KEY, status TEXT NOT NULL, error TEXT,
                 labels TEXT NOT NULL DEFAULT '{\"speakers\":{},\"assignments\":{}}'
              );",
         )?;
@@ -717,10 +718,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn queue_speakers(&self, id: &str, expected: Option<u16>) -> Result<Option<Meeting>> {
-        if expected.is_some_and(|count| !(1..=16).contains(&count)) {
-            return Err("참여자 수는 1명에서 16명 사이로 입력해 주세요.".into());
-        }
+    pub fn queue_speakers(&self, id: &str) -> Result<Option<Meeting>> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let meeting = tx
@@ -739,9 +737,9 @@ impl Store {
             return Ok(None);
         }
         tx.execute(
-            "INSERT INTO speaker_runs(meeting_id,status,expected) VALUES(?1,'queued',?2)
-             ON CONFLICT(meeting_id) DO UPDATE SET status='queued',expected=excluded.expected,error=NULL",
-            params![id, expected],
+            "INSERT INTO speaker_runs(meeting_id,status) VALUES(?1,'queued')
+             ON CONFLICT(meeting_id) DO UPDATE SET status='queued',error=NULL",
+            [id],
         )?;
         tx.commit()?;
         Ok(Some(meeting))
@@ -907,8 +905,8 @@ fn read_meeting(row: &Row<'_>) -> rusqlite::Result<Meeting> {
             )
         })
     }
-    let mut labels: SpeakerLabels = if row.get::<_, Option<String>>(11)?.is_some() {
-        json(row, 11)?
+    let mut labels: SpeakerLabels = if row.get::<_, Option<String>>(10)?.is_some() {
+        json(row, 10)?
     } else {
         SpeakerLabels::default()
     };
@@ -919,7 +917,7 @@ fn read_meeting(row: &Row<'_>) -> rusqlite::Result<Meeting> {
         }
     }
     Ok(Meeting {
-        note: row.get(12)?,
+        note: row.get(11)?,
         id: row.get(0)?,
         title: row.get(1)?,
         created_at: row.get(2)?,
@@ -933,7 +931,7 @@ fn read_meeting(row: &Row<'_>) -> rusqlite::Result<Meeting> {
             error: row
                 .get::<_, Option<String>>(9)?
                 .map(|error| error.replace("화자", "참여자")),
-            expected: row.get(10)?,
+            needs_review: labels.needs_review(),
             labels,
         },
     })
@@ -1008,7 +1006,7 @@ mod tests {
         assert!(store
             .save_transcript(&meeting.id, &[segment], 1.0, true)?
             .is_none());
-        assert!(store.queue_speakers(&meeting.id, None)?.is_none());
+        assert!(store.queue_speakers(&meeting.id)?.is_none());
         Ok(())
     }
 
@@ -1042,7 +1040,7 @@ mod tests {
                     .get::<_, u32>(0))?,
             0
         );
-        assert!(store.queue_speakers(&meeting.id, None)?.is_none());
+        assert!(store.queue_speakers(&meeting.id)?.is_none());
         Ok(())
     }
 
@@ -1129,7 +1127,7 @@ mod tests {
             },
         ];
         store.save_transcript(&meeting.id, &segments, 3.0, false)?;
-        assert!(store.queue_speakers(&meeting.id, Some(1))?.is_some());
+        assert!(store.queue_speakers(&meeting.id)?.is_some());
         store.save_speakers(
             &meeting.id,
             &SpeakerLabels {
@@ -1243,10 +1241,23 @@ mod tests {
     }
 
     #[test]
-    fn restores_legacy_summary_jobs_as_completed_transcripts() -> Result<()> {
+    fn preserves_legacy_columns_while_restoring_transcripts_and_retrying_speakers() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let root = scratch.path().join("app-data");
         let store = Store::new(root.clone())?;
+        let db = store.connect()?;
+        let retired_columns: u32 = db.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM pragma_table_info('meetings') WHERE name='summary') +
+                (SELECT COUNT(*) FROM pragma_table_info('speaker_runs') WHERE name='expected')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retired_columns, 0);
+        db.execute_batch(
+            "ALTER TABLE meetings ADD COLUMN summary TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE speaker_runs ADD COLUMN expected INTEGER;",
+        )?;
         let audio = scratch.path().join("meeting.wav");
         fs::write(&audio, "fixture")?;
         let meeting = store.import_audio(&audio, "queued")?;
@@ -1265,6 +1276,10 @@ mod tests {
             "UPDATE meetings SET status='summarizing',summary='[1]' WHERE id=?1",
             [&meeting.id],
         )?;
+        db.execute(
+            "UPDATE speaker_runs SET status='ready',expected=2 WHERE meeting_id=?1",
+            [&meeting.id],
+        )?;
 
         let reopened = Store::new(root)?;
         let result = reopened.list()?.remove(0);
@@ -1276,6 +1291,40 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(legacy, "[1]");
+        assert!(reopened.queue_speakers(&meeting.id)?.is_some());
+        let legacy_count: u16 = reopened.connect()?.query_row(
+            "SELECT expected FROM speaker_runs WHERE meeting_id=?1",
+            [&meeting.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn exports_review_status_using_the_automatic_participant_limit() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let store = Store::new(scratch.path().join("app-data"))?;
+        let audio = scratch.path().join("meeting.wav");
+        fs::write(&audio, "fixture")?;
+        let meeting = store.import_audio(&audio, "queued")?;
+        let db = store.connect()?;
+        for (count, needs_review) in [(17_u32, false), (100, false), (101, true)] {
+            let labels = SpeakerLabels {
+                speakers: (1..=count)
+                    .map(|id| (id, default_speaker_name(id)))
+                    .collect(),
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO speaker_runs(meeting_id,status,labels) VALUES(?1,'ready',?2)
+                 ON CONFLICT(meeting_id) DO UPDATE SET labels=excluded.labels",
+                params![meeting.id, serde_json::to_string(&labels)?],
+            )?;
+            let result = store.list()?.remove(0);
+            let serialized = serde_json::to_value(&result.diarization)?;
+            assert_eq!(serialized["needsReview"], needs_review);
+        }
         Ok(())
     }
 
@@ -1293,8 +1342,8 @@ mod tests {
             text: "한국어 테스트".into(),
         };
         store.save_transcript(&meeting.id, &[segment], 1.0, false)?;
-        assert!(store.queue_speakers(&meeting.id, Some(2))?.is_some());
-        assert!(store.queue_speakers(&meeting.id, None)?.is_none());
+        assert!(store.queue_speakers(&meeting.id)?.is_some());
+        assert!(store.queue_speakers(&meeting.id)?.is_none());
         store.save_speakers(
             &meeting.id,
             &SpeakerLabels {
@@ -1359,7 +1408,7 @@ mod tests {
         })
         .collect::<Vec<_>>();
         store.save_transcript(&meeting.id, &segments, 32.0, false)?;
-        store.queue_speakers(&meeting.id, Some(2))?;
+        store.queue_speakers(&meeting.id)?;
         let original = SpeakerLabels {
             speakers: BTreeMap::from([(1, "진행자".into()), (2, "참여자 2".into())]),
             assignments: BTreeMap::from([(3, 2), (5, 2), (8, 1)]),

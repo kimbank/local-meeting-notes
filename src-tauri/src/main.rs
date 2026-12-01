@@ -403,7 +403,7 @@ async fn start_speaker_analysis(app: AppHandle, id: String) -> std::result::Resu
         {
             return Err("참여자 분리 실행 엔진을 준비해 주세요.".into());
         }
-        if let Some(meeting) = state.store.queue_speakers(&id, None)? {
+        if let Some(meeting) = state.store.queue_speakers(&id)? {
             process_speakers(app.clone(), meeting, models);
         }
         Ok(())
@@ -584,8 +584,7 @@ fn run_processing_queue(app: AppHandle, stage: ProcessingStage) {
                     run_transcript_job(&app, &state, meeting, models, preview, control);
                 }
                 ProcessingJob::Speakers(meeting, models) => {
-                    let result =
-                        diarization::run(&app, &state.store, &meeting, &models, None, control);
+                    let result = diarization::run(&app, &state.store, &meeting, &models, control);
                     if let Err(error) = result {
                         if let Err(write_error) =
                             state.store.fail_speakers(&meeting.id, &error.to_string())

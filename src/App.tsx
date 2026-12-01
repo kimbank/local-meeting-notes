@@ -7,7 +7,7 @@ import SettingsPage, { useAccent } from './SettingsPage';
 import DeleteRecordingDialog from './DeleteRecordingDialog';
 import MeetingCopyActions, { defaultSummaryPrompt, loadSummaryPrompt, summaryPromptKey } from './MeetingCopyActions';
 import MeetingNote from './MeetingNote';
-import { speakersBusy, speakerLabelsNeedReview, type Diarization } from './speakerLabels';
+import { speakersBusy, type Diarization } from './speakerLabels';
 import SpeakerChangeDialog, { type SpeakerChange, type SpeakerSelection } from './SpeakerChangeDialog';
 import TranscriptTurn, { groupTranscript, type DisplayTurn, type Segment, type TranscriptEdit } from './TranscriptTurn';
 import { alignTranscriptEdit, groupLiveTranscript, joinTranscriptText } from './transcriptText';
@@ -38,9 +38,8 @@ const initial: Overview = {
   meetings: [], modelsReady: false, missingEngines: [], speakerModelsReady: false,
   speakerEngineReady: false, recordingStatus: 'idle', recordingElapsed: 0, processingProgress: [],
 };
-const statusLabels: Record<Status, string> = {
+const statusLabels: Record<Exclude<Status, 'ready' | 'failed'>, string> = {
   recording: '녹음 중', waiting: '처리 대기', queued: '전사 대기 중', transcribing: '전사 중',
-  ready: '완료', failed: '다시 시도 필요',
 };
 const dateLabel = new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: 'short', day: 'numeric' });
 
@@ -51,6 +50,23 @@ function clock(seconds: number) {
   return minutes >= 60
     ? two(Math.floor(minutes / 60)) + ':' + two(minutes % 60) + ':' + two(whole % 60)
     : two(minutes) + ':' + two(whole % 60);
+}
+
+function RetryStatus({ title, disabled, onRetry }: {
+  title: string;
+  disabled: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <span className="meeting-status">
+      <span className="meeting-failure" role="status">{title} 실패</span>
+      <span aria-hidden="true">-</span>
+      <button className="meeting-retry" type="button" disabled={disabled}
+        aria-label={`${title} 다시 시도`} onClick={onRetry}>
+        <Icon name="retry" />다시 시도
+      </button>
+    </span>
+  );
 }
 
 export default function App() {
@@ -475,15 +491,20 @@ function MeetingDetail({
   const activeSegment = meeting.segments.find((segment) => time >= segment.start && time < segment.end);
   const activeSegmentId = playing || time > 0 ? activeSegment?.id : undefined;
   const { speakers, assignments, linked_segments } = meeting.diarization.labels;
-  const labelsNeedReview = speakerLabelsNeedReview(meeting.diarization);
+  const labelsNeedReview = meeting.diarization.needsReview;
   const hasSpeakers = !labelsNeedReview && Object.keys(speakers).length > 0;
   const omitInferredFillers = meeting.status === 'ready' && !speakersBusy(meeting.diarization) && !labelsNeedReview;
   const turns = useMemo(() => groupTranscript(
     meeting.segments, hasSpeakers ? assignments : undefined, omitInferredFillers, linked_segments,
   ), [meeting.segments, hasSpeakers, assignments, omitInferredFillers, linked_segments]);
-  const transcribing = meeting.status === 'transcribing';
-  const busy = meeting.status === 'queued' || transcribing;
+  const status = meeting.status;
+  const transcribing = status === 'transcribing';
+  const busy = status === 'queued' || status === 'transcribing';
   const separatingSpeakers = speakersBusy(meeting.diarization);
+  const speakersFailed = meeting.diarization.status === 'failed' && meeting.segments.length > 0;
+  const transcriptFailureReason = meeting.error?.startsWith('앱이 종료되어 처리가 중단되었습니다.')
+    ? '앱이 종료되어 전사가 중단됐습니다.'
+    : meeting.error || '전사 작업을 완료하지 못했습니다.';
   const activeStage = transcribing ? 'transcript'
     : meeting.diarization.status === 'running' ? 'speakers' : undefined;
   const processingPercent = processingProgress.find(
@@ -580,29 +601,34 @@ function MeetingDetail({
       <div className="detail-header">
         <div className="detail-meta">
           <span>{dateLabel.format(meeting.createdAt)}</span>
-          {busy ? (
-            <span className="meeting-progress" role="status">
+          {busy && (
+            <span className="meeting-status meeting-progress" role="status">
               <span className="meeting-progress-spinner" aria-hidden="true" />
-              {statusLabels[meeting.status]}
+              {statusLabels[status]}
               {activeStage === 'transcript' && progressSuffix}
             </span>
-          ) : meeting.status !== 'ready' && (
-            <span className={'status ' + meeting.status}>{live && !recording ? '저장 대기' : statusLabels[meeting.status]}</span>
+          )}
+          {status === 'failed' && <RetryStatus title="전사" disabled={!canProcess} onRetry={onProcess} />}
+          {(status === 'recording' || status === 'waiting') && (
+            <span className="meeting-status">{live && !recording ? '저장 대기' : statusLabels[status]}</span>
           )}
           {(liveWaiting || liveTranscribing) && (
-            <span className="meeting-progress" role="status">
+            <span className="meeting-status meeting-progress" role="status">
               <span className="meeting-progress-spinner" aria-hidden="true" />
               {liveWaiting ? '전사 대기 중' : '전사 중'}
             </span>
           )}
           {separatingSpeakers && (
-            <span className="meeting-progress" role="status">
+            <span className="meeting-status meeting-progress" role="status">
               <span className="meeting-progress-spinner" aria-hidden="true" />
               {meeting.diarization.status === 'queued'
                 ? '참여자 분리 대기 중 - 다른 회의의 참여자 분리가 끝나면 시작합니다.'
                 : '참여자 분리 중'}
               {activeStage === 'speakers' && progressSuffix}
             </span>
+          )}
+          {speakersFailed && !editingTranscript && (
+            <RetryStatus title="참여자 분리" disabled={speakerBusy || busy} onRetry={onRetrySpeakers} />
           )}
         </div>
         <div className="detail-title-row">
@@ -663,11 +689,12 @@ function MeetingDetail({
         const viewport = event.currentTarget;
         followPreview.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 48;
       }}>
-        {(meeting.status === 'waiting' || meeting.status === 'failed') && (
+        {status === 'failed' && <p className="detail-empty" role="status">{transcriptFailureReason}</p>}
+        {status === 'waiting' && (
           <div className="job-message">
             <p>{meeting.error ?? '원본을 저장했습니다. 모델과 실행 엔진이 준비되면 처리할 수 있습니다.'}</p>
             <button type="button" className="button button-outline" disabled={!canProcess} onClick={onProcess}>
-              {meeting.status === 'failed' ? '다시 시도' : '전사 시작'}
+              전사 시작
             </button>
           </div>
         )}
@@ -688,35 +715,25 @@ function MeetingDetail({
             )}
           </div>
         ) : meeting.segments.length ? (
-          <>
-            {!editingTranscript && meeting.diarization.status === 'failed' && (
-              <div className="speaker-retry">
-                <span role="status">참여자를 구분하지 못했습니다.</span>
-                <button type="button" disabled={speakerBusy || busy} onClick={onRetrySpeakers}>
-                  <Icon name="retry" />다시 시도
-                </button>
-              </div>
-            )}
-            <div className="transcript" aria-label="타임스탬프 전사문">
-              {!turns.length && <p className="detail-empty">표시할 전사 구간이 없습니다.</p>}
-              {turns.map((turn, index) => {
-                const { startSegment: first, endSegment: last, speaker } = turn;
-                const speakerName = speaker != null ? speakers[speaker] : undefined;
-                return <TranscriptTurn key={first.id} time={clock(first.start)} turn={turn}
-                  speakerName={speakerName}
-                  continuation={speaker != null && turns[index - 1]?.speaker === speaker}
-                  activeSegmentId={activeSegmentId} onPlay={(start) => seek(start, true)}
-                  editor={transcriptDraft && {
-                    text: transcriptDraft.turns[first.id]?.text,
-                    onChange: (text) => onEditText(turn, text),
-                    saving: savingTranscript,
-                  }}
-                  onSpeaker={canEditSpeaker && !editingTranscript ? (anchor) => setSpeakerSelection({ anchor, source: speaker ?? null,
-                    firstSegment: first.id, lastSegment: last.id }) : undefined} />;
-              })}
-            </div>
-          </>
-        ) : !transcribing && meeting.status !== 'failed' && <p className="detail-empty" role={busy ? 'status' : undefined}>
+          <div className="transcript" aria-label="타임스탬프 전사문">
+            {!turns.length && <p className="detail-empty">표시할 전사 구간이 없습니다.</p>}
+            {turns.map((turn, index) => {
+              const { startSegment: first, endSegment: last, speaker } = turn;
+              const speakerName = speaker != null ? speakers[speaker] : undefined;
+              return <TranscriptTurn key={first.id} time={clock(first.start)} turn={turn}
+                speakerName={speakerName}
+                continuation={speaker != null && turns[index - 1]?.speaker === speaker}
+                activeSegmentId={activeSegmentId} onPlay={(start) => seek(start, true)}
+                editor={transcriptDraft && {
+                  text: transcriptDraft.turns[first.id]?.text,
+                  onChange: (text) => onEditText(turn, text),
+                  saving: savingTranscript,
+                }}
+                onSpeaker={canEditSpeaker && !editingTranscript ? (anchor) => setSpeakerSelection({ anchor, source: speaker ?? null,
+                  firstSegment: first.id, lastSegment: last.id }) : undefined} />;
+            })}
+          </div>
+        ) : !transcribing && status !== 'failed' && <p className="detail-empty" role={busy ? 'status' : undefined}>
           {busy ? queuedTranscriptHelp : '표시할 전사 구간이 없습니다.'}
         </p>
         }
