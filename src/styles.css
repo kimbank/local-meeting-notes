@@ -165,8 +165,7 @@ svg { flex: none; }
 .detail-title-input:focus-visible { outline-color: var(--primary-ink); }
 .detail-title-input[aria-invalid="true"] { outline-color: #9d3039; }
 .detail-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; }
-.meeting-status { display: inline-flex; align-items: center; gap: 6px; }
-.meeting-status::before { content: "-"; color: var(--muted); }
+.meeting-status { display: inline-flex; align-items: center; gap: 6px; padding-left: 8px; border-left: 1px solid var(--line); }
 .meeting-failure { color: #8c3728; }
 .meeting-retry { display: inline-flex; align-items: center; gap: 3px; min-height: 24px; padding: 0 3px; border: 0; border-radius: 4px; color: var(--primary-ink); background: transparent; font-size: inherit; font-weight: 600; white-space: nowrap; }
 .meeting-retry:hover:not(:disabled) { background: var(--primary-subtle); }
