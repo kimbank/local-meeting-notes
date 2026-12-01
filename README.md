@@ -2,14 +2,31 @@
 
 Sotes는 Apple Silicon Mac에서 한국어 회의를 녹음하고 전사문을 만드는 오프라인 데스크톱 앱입니다. 녹음, 전사문, 참여자 이름, 메모는 기기에 저장됩니다.
 
-## macOS 설치
+## macOS에서 직접 빌드하기
 
-설치 ZIP은 Apple Silicon용이며 최소 빌드 대상은 macOS 15.0입니다.
+Sotes는 소스로 제공됩니다. Apple Silicon Mac에서 저장소를 클론하고 직접 빌드해 사용합니다. 최소 빌드 대상은 macOS 15.0입니다.
 
-1. 받은 ZIP을 풀고 `Sotes.app`을 **응용 프로그램** 폴더로 옮깁니다.
-2. Sotes를 열고 녹음할 때 마이크 접근을 허용합니다. 전사·참여자 분리 모델과 실행 엔진은 앱에 들어 있습니다.
+```sh
+git clone https://github.com/semnil5202/local-meeting-notes.git
+cd local-meeting-notes
+```
 
-미공증 빌드라면 첫 실행에 macOS 보안 안내가 표시될 수 있습니다. [Apple의 앱 열기 안내](https://support.apple.com/ko-kr/102445)
+[개발 및 macOS 빌드 안내](docs/development.md)에 따라 의존성, 실행 엔진, 모델 팩을 준비한 뒤 저장소 루트에서 빌드합니다.
+
+```sh
+npm run bundle:mac
+```
+
+생성된 앱에는 전사·참여자 분리 모델과 실행 엔진이 들어 있습니다. 빌드한 Mac에서 실행하려면 앱에 로컬 서명을 적용하고 엽니다.
+
+```sh
+sotes_app="src-tauri/target/release/bundle/macos/Sotes.app"
+codesign --force --sign - "$sotes_app"
+codesign --verify --deep --strict "$sotes_app"
+open "$sotes_app"
+```
+
+앱을 계속 쓸 경우 `Sotes.app`을 **응용 프로그램** 폴더로 옮겨도 됩니다. 첫 녹음 시 마이크 접근을 허용합니다.
 
 ## 주요 기능
 
@@ -53,12 +70,6 @@ Sotes는 Apple Silicon Mac에서 한국어 회의를 녹음하고 전사문을 �
 
 ![아홉 가지 테마 색상과 요약 프롬프트 편집기가 표시된 설정 화면](docs/images/two-speaker-demo/settings.png)
 
-## 설치 파일 공유
-
-Sotes를 ZIP으로 공유할 때는 동봉한 엔진·모델의 라이선스 전문과 저작권 고지, 실제 FFmpeg 실행 파일에 대응하는 소스와 빌드 정보를 함께 준비합니다. [공유 시 제공할 파일](THIRD_PARTY_NOTICES.md#설치본을-공유할-때)
-
 ## 라이선스
 
 Sotes의 소스 코드와 자체 제작 아이콘은 [MIT 라이선스](LICENSE)를 따릅니다. 엔진, 모델 가중치, 오픈소스 의존성의 출처와 라이선스는 [제3자 고지](THIRD_PARTY_NOTICES.md)에 정리했습니다.
-
-소스에서 실행하거나 빌드하려면 [개발 및 macOS 빌드 안내](docs/development.md)를 참고하세요.
