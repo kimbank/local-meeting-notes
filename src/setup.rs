@@ -230,12 +230,19 @@ fn install_via_homebrew(formula: &str) -> Result<()> {
             "Homebrew(brew)를 찾을 수 없습니다. Nix 또는 패키지 매니저로 '{formula}'를 직접 설치해 주세요."
         )
     })?;
-    let status = Command::new(brew)
+    let output = Command::new(brew)
         .args(["install", formula])
         .stdin(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(format!("brew install {formula} 실행에 실패했습니다 ({status}).").into());
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.lines().rev().map(str::trim).find(|line| !line.is_empty());
+        let mut message = format!("brew install {formula} 실패 ({})", output.status);
+        if let Some(detail) = detail {
+            message.push_str(" — ");
+            message.extend(detail.chars().filter(|c| !c.is_control()).take(300));
+        }
+        return Err(message.into());
     }
     Ok(())
 }
