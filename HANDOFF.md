@@ -194,7 +194,7 @@ flowchart TD
 | macOS 지원 | 최소 버전 대상으로 빌드한 Apple Silicon 앱 한 벌 | macOS 15·26·27은 같은 앱으로 검증한다. 공통 빌드로 해결할 수 없는 OS별 엔진 제약이 확인되면 별도 빌드를 검토한다. |
 | 전사문 편집 | 회의 제목과 기존 구간의 텍스트를 함께 저장 | 변경 사항을 하나의 트랜잭션으로 저장한다. 빈 제목과 빈 구간 저장을 막고 음성·재생 위치·참여자 배정을 보존한다. |
 | 상세 화면 동작 | 회의 추가는 왼쪽 목록 하단, 복사는 상세 제목 위 우측 | 복사 버튼을 별도 행에서 찾을 수 있고 선택한 회의에 적용한다. |
-| 참여자 분리 | `sherpa-onnx` 자동 감지 | 임계값은 1.00, 자동 감지 결과 한도는 100명이다. 화면은 백엔드의 검토 필요 여부를 사용한다. 인원 직접 지정 경로를 제거했고, 설치본은 Sherpa와 해당 모델만 사용한다. [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/index.html) |
+| 참여자 분리 | `sherpa-onnx` 자동 감지 | 임계값은 0.90, 자동 감지 결과 한도는 100명이다. 화면은 백엔드의 검토 필요 여부를 사용한다. 인원 직접 지정 경로를 제거했고, 설치본은 Sherpa와 해당 모델만 사용한다. [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/index.html) |
 
 ## 배제한 대안
 

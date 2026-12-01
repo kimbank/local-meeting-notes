@@ -13,7 +13,7 @@ use tauri::AppHandle;
 
 pub const ENGINE: &str = "sherpa-onnx-offline-speaker-diarization";
 const MAX_MODEL_THREADS: usize = 4;
-const AUTO_CLUSTER_THRESHOLD: f32 = 1.00;
+const AUTO_CLUSTER_THRESHOLD: f32 = 0.90;
 pub(crate) const MAX_AUTO_SPEAKERS: usize = 100;
 // Whisper and Sherpa report fractional timestamps. Allow rounding at the bounds.
 const MAX_BRIDGED_DURATION: f64 = 1.001;
