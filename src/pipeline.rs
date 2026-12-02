@@ -1,7 +1,7 @@
 use crate::{
     config::RuntimeConfig,
     recording::PreviewChunk,
-    store::{Meeting, Models, Segment, Store},
+    store::{Meeting, Models, Segment, Store, TranscriptMode},
     Result,
 };
 use serde::Deserialize;
@@ -18,7 +18,26 @@ use std::{
 #[cfg(test)]
 const ENGINES: [&str; 2] = ["ffmpeg", "whisper-cli"];
 const REPEATED_FILLER_CONTEXT: f64 = 2.0;
-pub(crate) type Progress<'a> = &'a (dyn Fn(u8) + Sync);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobProgress {
+    Preparing,
+    ConvertingAudio,
+    StartingEngine,
+    Inference(u8),
+    CheckingRepeats,
+    Saving,
+}
+
+impl JobProgress {
+    pub fn percent(self) -> Option<u8> {
+        match self {
+            Self::Inference(percent) => Some(percent),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) type Progress<'a> = &'a (dyn Fn(JobProgress) + Sync);
 
 #[derive(Clone, Copy)]
 pub(crate) struct JobControl<'a> {
@@ -27,6 +46,12 @@ pub(crate) struct JobControl<'a> {
 }
 
 impl JobControl<'_> {
+    fn report(self, progress: JobProgress) {
+        if let Some(report) = self.progress {
+            report(progress);
+        }
+    }
+
     pub fn check(self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -38,6 +63,7 @@ impl JobControl<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &RuntimeConfig,
     store: &Store,
@@ -45,6 +71,7 @@ pub fn run(
     models: &Models,
     language: &str,
     auto_separate: bool,
+    mode: TranscriptMode,
     control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
     process(
@@ -54,6 +81,7 @@ pub fn run(
         models,
         language,
         auto_separate,
+        mode,
         control,
     )
 }
@@ -66,13 +94,14 @@ fn process(
     models: &Models,
     language: &str,
     auto_separate: bool,
+    mode: TranscriptMode,
     control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
     if !store.begin_transcription(&meeting.id)? {
         return Ok(None);
     }
     control.check()?;
-    if !meeting.segments.is_empty() {
+    if mode == TranscriptMode::Resume && !meeting.segments.is_empty() {
         return store.save_transcript(
             &meeting.id,
             &meeting.segments,
@@ -99,6 +128,7 @@ fn process(
     )?;
     let segments = retry_repeated_fillers(segments, duration, |start, end| {
         control.check()?;
+        control.report(JobProgress::CheckingRepeats);
         let first = (start * rate).round() as u32;
         let last = (end * rate).round() as u32;
         let output = work.path().join(format!("repeat-{first}-{last}"));
@@ -117,7 +147,8 @@ fn process(
         )
     });
     control.check()?;
-    store.save_transcript(&meeting.id, &segments, duration, auto_separate)
+    control.report(JobProgress::Saving);
+    store.write_transcript(&meeting.id, &segments, duration, auto_separate, mode)
 }
 
 fn write_audio_range(
@@ -300,6 +331,7 @@ pub(crate) fn normalize_audio(
     control: JobControl<'_>,
 ) -> Result<()> {
     let mut ffmpeg = command(path, "ffmpeg")?;
+    control.report(JobProgress::ConvertingAudio);
     ffmpeg
         .args([
             "-nostdin",
@@ -350,9 +382,7 @@ pub(crate) fn run_inference(
 ) -> Result<Vec<u8>> {
     let launch = |command: &mut Command| -> Result<Output> {
         control.check()?;
-        if let Some(progress) = control.progress {
-            progress(0);
-        }
+        control.report(JobProgress::StartingEngine);
         let result = streaming_output(command, control);
         control.check()?;
         Ok(result.map_err(|error| format!("{stage} 실행 오류 ({error})"))?)
@@ -405,7 +435,7 @@ fn streaming_output(command: &mut Command, control: JobControl<'_>) -> io::Resul
                     progress_percent(&String::from_utf8_lossy(&line))
                         .map(|percent| (progress, percent))
                 }) {
-                    progress(percent);
+                    progress(JobProgress::Inference(percent));
                 } else {
                     logs.extend_from_slice(&line);
                 }
@@ -602,7 +632,9 @@ mod tests {
             JobControl {
                 cancelled: &AtomicBool::new(false),
                 progress: Some(&|value| {
-                    percent.store(value, Ordering::Relaxed);
+                    if let Some(value) = value.percent() {
+                        percent.store(value, Ordering::Relaxed);
+                    }
                 }),
             },
         )?;
@@ -628,7 +660,7 @@ mod tests {
             JobControl {
                 cancelled: &cancelled,
                 progress: Some(&|percent| {
-                    if percent == 25 {
+                    if percent == JobProgress::Inference(25) {
                         cancelled.store(true, Ordering::Release);
                     }
                 }),
@@ -641,6 +673,43 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(!child.get_args().any(|arg| arg == "--no-gpu"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_retranscription_reads_the_source_even_with_saved_text() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let store = Store::new(scratch.path().join("state"))?;
+        let source = scratch.path().join("source.wav");
+        std::fs::write(&source, b"audio")?;
+        let id = store.import_audio(&source, "queued")?.id;
+        let prior = Segment {
+            id: 1,
+            start: 0.0,
+            end: 1.0,
+            text: "기존".into(),
+        };
+        store.save_transcript(&id, &[prior], 1.0, false)?;
+        let meeting = store.queue_retranscription(&id)?;
+        let models = Models {
+            whisper: "unused".into(),
+            glossary_prompt: None,
+        };
+        let result = process(
+            |_| None,
+            &store,
+            &meeting,
+            &models,
+            "ko",
+            false,
+            TranscriptMode::Replace,
+            JobControl {
+                cancelled: &AtomicBool::new(false),
+                progress: None,
+            },
+        );
+        assert!(result.is_err()); // decoding needs FFmpeg, unlike cached recovery
+        assert_eq!(store.list()?[0].segments[0].text, "기존");
         Ok(())
     }
 
@@ -700,6 +769,7 @@ mod tests {
             &models,
             "ko",
             false,
+            TranscriptMode::Resume,
             control,
         )?;
         let result = store.list()?.remove(0);

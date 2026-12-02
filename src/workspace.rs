@@ -2,11 +2,11 @@ use crate::{
     clipboard,
     config::{RuntimeConfig, SaveOutcome},
     diarization,
-    pipeline::{self, JobControl},
+    pipeline::{self, JobControl, JobProgress},
     recording,
     store::{
         AccentColor, Meeting, Models, SpeakerChange, SpeakerModels, Store, TitleEdit,
-        TranscriptEdit, DEFAULT_SUMMARY_PROMPT,
+        TranscriptEdit, TranscriptMode, DEFAULT_SUMMARY_PROMPT,
     },
     Result, INTERRUPTED,
 };
@@ -19,6 +19,7 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +87,7 @@ impl Processing {
 }
 
 enum ProcessingJob {
-    Transcript(Meeting, Models, String),
+    Transcript(Meeting, Models, String, TranscriptMode),
     Speakers(Meeting, SpeakerModels),
 }
 
@@ -115,7 +116,8 @@ impl ProcessingJob {
 pub struct ProcessingProgress {
     pub meeting_id: String,
     pub stage: ProcessingStage,
-    pub percent: u8,
+    pub phase: JobProgress,
+    pub started: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +297,7 @@ impl Workspace {
                 meeting.clone(),
                 models,
                 language,
+                TranscriptMode::Resume,
             ));
         }
         self.bump_revision();
@@ -449,6 +452,14 @@ impl Workspace {
     }
 
     pub fn start_processing(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.queue_transcript(id, TranscriptMode::Resume)
+    }
+
+    pub fn retranscribe(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.queue_transcript(id, TranscriptMode::Replace)
+    }
+
+    fn queue_transcript(self: &Arc<Self>, id: &str, mode: TranscriptMode) -> Result<()> {
         let cfg = self.config_snapshot();
         let models = cfg
             .whisper_model()
@@ -457,12 +468,12 @@ impl Workspace {
             return Err("ffmpeg 및 whisper-cli 실행 엔진을 준비해 주세요.".into());
         }
         let language = cfg.language().to_owned();
-        if let Some(meeting) = self.store.queue(id)? {
-            self.enqueue_job(ProcessingJob::Transcript(
-                meeting,
-                models,
-                language,
-            ));
+        let meeting = match mode {
+            TranscriptMode::Resume => self.store.queue(id)?,
+            TranscriptMode::Replace => Some(self.store.queue_retranscription(id)?),
+        };
+        if let Some(meeting) = meeting {
+            self.enqueue_job(ProcessingJob::Transcript(meeting, models, language, mode));
         }
         self.bump_revision();
         Ok(())
@@ -586,16 +597,17 @@ impl Workspace {
                     progress[lane] = Some(ProcessingProgress {
                         meeting_id: job.meeting_id().to_owned(),
                         stage,
-                        percent: 0,
+                        phase: JobProgress::Preparing,
+                        started: Instant::now(),
                     });
                 }
                 workspace.bump_revision();
-                let report = |percent| {
+                let report = |phase| {
                     let mut changed = false;
                     if let Ok(mut progress) = workspace.processing_progress.lock() {
                         if let Some(progress) = progress[lane].as_mut() {
-                            if progress.percent != percent {
-                                progress.percent = percent;
+                            if progress.phase != phase {
+                                progress.phase = phase;
                                 changed = true;
                             }
                         }
@@ -609,8 +621,8 @@ impl Workspace {
                     progress: Some(&report),
                 };
                 match job {
-                    ProcessingJob::Transcript(meeting, models, language) => {
-                        workspace.run_transcript_job(meeting, models, &language, control);
+                    ProcessingJob::Transcript(meeting, models, language, mode) => {
+                        workspace.run_transcript_job(meeting, models, &language, mode, control);
                     }
                     ProcessingJob::Speakers(meeting, models) => {
                         let cfg = workspace.config_snapshot();
@@ -640,6 +652,7 @@ impl Workspace {
         meeting: Meeting,
         models: Models,
         language: &str,
+        mode: TranscriptMode,
         control: JobControl<'_>,
     ) {
         let cfg = self.config_snapshot();
@@ -656,6 +669,7 @@ impl Workspace {
                 &models,
                 language,
                 speaker_models.is_some(),
+                mode,
                 control,
             ),
             Err(_) => Err(INTERRUPTED.into()),
@@ -702,11 +716,13 @@ mod tests {
             target.clone(),
             models(),
             "ko".into(),
+            TranscriptMode::Resume,
         ));
         processing.queues[0].enqueue(ProcessingJob::Transcript(
             other.clone(),
             models(),
             "ko".into(),
+            TranscriptMode::Resume,
         ));
         assert!(store.begin_transcription(&target.id)?);
         processing.begin_deletion(&target.id)?;

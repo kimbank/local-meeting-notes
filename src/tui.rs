@@ -890,21 +890,42 @@ fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, 
             "  │  원본 저장됨 ([P] 전체 전사)",
             Style::default().fg(Color::Yellow),
         )),
-        "queued" => meta_spans.push(Span::styled(
-            "  │  전사 대기 중",
-            Style::default().fg(Color::Yellow),
+        "ready" => meta_spans.push(Span::styled(
+            "  │  전사 완료",
+            Style::default().fg(Color::Green),
         )),
+        "queued" => meta_spans.insert(
+            0,
+            Span::styled(
+                if meeting.segments.is_empty() {
+                    "전사 대기 중  │  "
+                } else {
+                    "재전사 대기 중  │  "
+                },
+                Style::default().fg(Color::Yellow),
+            ),
+        ),
         "transcribing" => {
             let pct = app
                 .active_processing_percent(meeting)
                 .map_or(String::new(), |p| format!(" - {p}%"));
-            meta_spans.push(Span::styled(
-                format!("  │  전사 중{pct}"),
-                Style::default().fg(Color::Rgb(250, 204, 21)),
-            ));
+            let phase = app
+                .active_processing_detail(meeting)
+                .unwrap_or_else(|| "전사 준비 중".into());
+            meta_spans.insert(
+                0,
+                Span::styled(
+                    format!("{phase}{pct}  │  "),
+                    Style::default().fg(Color::Rgb(250, 204, 21)),
+                ),
+            );
         }
         "failed" => meta_spans.push(Span::styled(
-            "  │  전사 실패 ([R] 다시 시도)",
+            if meeting.segments.is_empty() {
+                "  │  전사 실패 ([R] 다시 시도)"
+            } else {
+                "  │  재전사 실패 · 기존 전사 보관"
+            },
             Style::default().fg(Color::Rgb(248, 113, 113)),
         )),
         _ => {}
@@ -979,6 +1000,7 @@ fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, 
         chips.push(Chip::new("[S] 설정", UiAction::OpenSettings));
     } else if meeting.status == "ready" {
         chips.push(Chip::new("[c] 전사복사", UiAction::CopyTranscript));
+        chips.push(Chip::new("[P] 재전사", UiAction::Retranscribe));
         chips.push(Chip::new("[y] 요약복사", UiAction::CopySummary));
         chips.push(Chip::new("[Y] 파일복사", UiAction::CopyAudio));
         chips.push(Chip::new("[n] 메모", UiAction::OpenNote));
@@ -990,12 +1012,17 @@ fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, 
         }
     } else {
         if matches!(meeting.status.as_str(), "waiting" | "failed") {
-            let label = if meeting.status == "waiting" {
-                "[P] 전체 전사"
+            let action = if meeting.segments.is_empty() {
+                let label = if meeting.status == "waiting" {
+                    "[P] 전체 전사"
+                } else {
+                    "[R] 재시도"
+                };
+                Chip::new(label, UiAction::RetryOrStart)
             } else {
-                "[R] 재시도"
+                Chip::new("[P] 재전사", UiAction::Retranscribe)
             };
-            chips.push(Chip::new(label, UiAction::RetryOrStart));
+            chips.push(action);
         }
         chips.push(Chip::new("[n] 메모", UiAction::OpenNote));
         chips.push(Chip::new("[Y] 파일복사", UiAction::CopyAudio));
@@ -1085,7 +1112,7 @@ fn draw_detail_body(
         return;
     }
 
-    if meeting.status == "failed" {
+    if meeting.status == "failed" && meeting.segments.is_empty() {
         let reason = meeting
             .error
             .as_deref()
@@ -1159,7 +1186,8 @@ fn draw_detail_body(
                     "전사 대기 중입니다. 곧 전사를 시작합니다."
                 }
             }
-            "transcribing" => "음성 전사를 실행하는 중입니다...",
+            "transcribing" => "전체 원본을 처리하고 있습니다.",
+            "ready" => "저장된 전사 구간이 없습니다. [P]로 원본을 다시 전사할 수 있습니다.",
             _ => "표시할 전사 구간이 없습니다.",
         };
         frame.render_widget(
@@ -1169,6 +1197,22 @@ fn draw_detail_body(
         return;
     }
 
+    let area = if meeting.status == "failed" {
+        let reason = meeting
+            .error
+            .as_deref()
+            .unwrap_or("원본 재전사를 완료하지 못했습니다.");
+        let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).split(area);
+        frame.render_widget(
+            Paragraph::new(format!("재전사 실패 · 기존 전사문을 표시합니다. {reason}"))
+                .style(Style::default().fg(Color::LightRed))
+                .wrap(Wrap { trim: false }),
+            rows[0],
+        );
+        rows[1]
+    } else {
+        area
+    };
     let turns = app.current_turns(meeting);
     if turns.is_empty() {
         frame.render_widget(
@@ -1756,25 +1800,44 @@ fn draw_modal(frame: &mut Frame, app: &mut AppState, modal: &Modal, area: Rect) 
                 );
             }
         }
-        Modal::TranscribeRecording { .. } => {
-            let popup = centered_rect(75, 64, 36, 9, area);
+        Modal::TranscribeRecording { .. } | Modal::ConfirmRetranscribe { .. } => {
+            let (title, message, confirm, cancel) = if matches!(
+                modal,
+                Modal::ConfirmRetranscribe { .. }
+            ) {
+                (
+                    " 원본 다시 전사 ",
+                    "원본 전체를 다시 전사할까요? 성공하면 수정한 전사문과 참여자 이름·배정이 교체됩니다. 실패하면 기존 결과를 보관합니다.",
+                    Chip::destructive("[Enter] 다시 전사", ModalClick::ConfirmPrimary),
+                    "[Esc] 취소",
+                )
+            } else {
+                (
+                    " 녹음 저장 완료 ",
+                    "저장한 원본 전체를 지금 전사할까요? 나중에 회의를 선택해 P를 눌러도 됩니다.",
+                    Chip::new("[Enter] 지금 전사", ModalClick::ConfirmPrimary),
+                    "[Esc] 나중에",
+                )
+            };
+            let popup = centered_rect(90, 66, 60, 12, area);
             app.regions.modal_rect = popup;
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(accent))
-                .title(" 녹음 저장 완료 ");
+                .title(title);
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             frame.render_widget(
-                Paragraph::new("저장한 원본 전체를 지금 전사할까요? 나중에 회의를 선택해 P를 눌러도 됩니다.")
-                    .wrap(Wrap { trim: false }),
-                Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(2)),
+                Paragraph::new(message).wrap(Wrap { trim: false }),
+                Rect::new(
+                    inner.x,
+                    inner.y,
+                    inner.width,
+                    inner.height.saturating_sub(2),
+                ),
             );
-            let chips = [
-                Chip::new("[Enter] 지금 전사", ModalClick::ConfirmPrimary),
-                Chip::subtle("[Esc] 나중에", ModalClick::CloseModal),
-            ];
+            let chips = [confirm, Chip::subtle(cancel, ModalClick::CloseModal)];
             if inner.height >= 2 {
                 for (i, chip) in chips.iter().enumerate() {
                     let y = inner.bottom() - 2 + i as u16;
@@ -2747,13 +2810,25 @@ fn draw_help_modal(
         Line::from("  /                 회의 제목 검색"),
         Line::from("  g / G / Ctrl+u/d  전사문 맨 위 / 맨 아래 / 반 페이지 스크롤"),
         Line::from(""),
-        Line::from(Span::styled("녹음 및 가져오기", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            "녹음 및 가져오기",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )),
         Line::from("  r / N             마이크 녹음 시작·종료 / 제목 지정 녹음"),
-        Line::from("  i                 오디오 파일 가져오기 (.m4a, .mp3, .wav · 드래그앤드롭 가능)"),
-        Line::from("  d / R / P / a     회의 삭제 / 전사 재시도·시작 / 참여자 재분석"),
+        Line::from(
+            "  i                 오디오 파일 가져오기 (.m4a, .mp3, .wav · 드래그앤드롭 가능)",
+        ),
+        Line::from(
+            "  P / R / a / d     원본 전사·재전사 / 실패 재시도 / 참여자 재분석 / 회의 삭제",
+        ),
         Line::from(""),
-        Line::from(Span::styled("재생 · 편집 · 복사", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
-        Line::from("  Enter / Space     선택 발언 위치 재생 / 재생·일시정지 (하단 재생바 드래그 탐색)"),
+        Line::from(Span::styled(
+            "재생 · 편집 · 복사",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(
+            "  Enter / Space     선택 발언 위치 재생 / 재생·일시정지 (하단 재생바 드래그 탐색)",
+        ),
         Line::from("  , / . 또는 ← / →  10초 뒤로 / 10초 앞으로"),
         Line::from("  p / e / t / n     참여자 변경·이름수정 / 전사문 편집 / 제목 수정 / 메모"),
         Line::from("  c / y / Y         전사문 복사 / 요약용 복사 / 녹음 파일 복사"),
@@ -2937,6 +3012,69 @@ mod tests {
             )));
             terminal.draw(|frame| draw(frame, &mut app))?;
             app.modal = None;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retranscribe_existing_transcript_requires_confirmation_and_preserves_on_error(
+    ) -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let original = app.selected_meeting().unwrap().segments[0].text.clone();
+        app.handle_event(key(KeyCode::Char('P')));
+        assert!(matches!(app.modal, Some(Modal::ConfirmRetranscribe { .. })));
+        app.handle_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let (rect, _) = app
+            .regions
+            .buttons
+            .iter()
+            .find(|(_, action)| *action == UiAction::Retranscribe)
+            .unwrap();
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x,
+            rect.y,
+        ));
+        assert!(matches!(app.modal, Some(Modal::ConfirmRetranscribe { .. })));
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let (rect, _) = app
+            .regions
+            .modal_hits
+            .iter()
+            .find(|(_, hit)| *hit == ModalClick::ConfirmPrimary)
+            .unwrap();
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x,
+            rect.y,
+        ));
+        assert!(app.modal.is_none());
+        assert!(app.toast.as_ref().is_some_and(|(_, error, _)| *error));
+        assert_eq!(app.selected_meeting().unwrap().segments[0].text, original);
+        Ok(())
+    }
+
+    #[test]
+    fn shift_p_retries_empty_ready_results_and_explains_busy_meetings() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        app.overview.meetings[0].segments.clear();
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::SHIFT,
+        )));
+        assert!(matches!(app.modal, Some(Modal::ConfirmRetranscribe { .. })));
+        app.handle_event(key(KeyCode::Esc));
+        for status in ["queued", "transcribing"] {
+            app.overview.meetings[0].status = status.into();
+            app.handle_event(key(KeyCode::Char('P')));
+            assert!(app.modal.is_none());
+            assert!(app
+                .toast
+                .as_ref()
+                .is_some_and(|(msg, _, _)| msg.contains("전사 대기")));
         }
         Ok(())
     }

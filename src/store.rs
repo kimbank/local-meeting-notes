@@ -222,15 +222,28 @@ pub struct Models {
     pub glossary_prompt: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptMode {
+    Resume,
+    Replace,
+}
+
 pub struct Store {
     root: PathBuf,
+    session_lock: fs::File,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("meetings"))?;
         fs::create_dir_all(root.join("models"))?;
-        let store = Self { root };
+        let session_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("session.lock"))?;
+        let store = Self { root, session_lock };
         let mut db = store.connect()?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -258,18 +271,27 @@ impl Store {
                 [],
             )?;
         }
+        // Only recover abandoned jobs when no other Sotes process is using this store.
+        // The immediate transaction serializes the transition to a shared session lock.
+        match store.session_lock.try_lock() {
+            Ok(()) => {
+                schema.execute(
+                    "UPDATE meetings SET status='ready', error=NULL WHERE status='summarizing' OR
+                     (status IN ('queued','transcribing') AND segments != '[]')",
+                    [],
+                )?;
+                schema.execute(
+                    "UPDATE meetings SET status='failed', error=?1 WHERE status IN ('recording','queued','transcribing')",
+                    [INTERRUPTED],
+                )?;
+                schema.execute("UPDATE speaker_runs SET status='failed', error=?1 WHERE status IN ('queued','running')", [INTERRUPTED])?;
+                store.session_lock.unlock()?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        store.session_lock.lock_shared()?;
         schema.commit()?;
-        // Earlier versions saved the transcript before generating a separate summary.
-        db.execute(
-            "UPDATE meetings SET status='ready', error=NULL WHERE status='summarizing' OR
-             (status IN ('queued','transcribing') AND segments != '[]')",
-            [],
-        )?;
-        db.execute(
-            "UPDATE meetings SET status='failed', error=?1 WHERE status IN ('recording','queued','transcribing')",
-            [INTERRUPTED],
-        )?;
-        db.execute("UPDATE speaker_runs SET status='failed', error=?1 WHERE status IN ('queued','running')", [INTERRUPTED])?;
         Self::migrate_participant_assignments(&mut db)?;
         let pending = {
             let mut query = db.prepare("SELECT id FROM pending_audio_deletes")?;
@@ -546,6 +568,23 @@ impl Store {
         Ok(meeting)
     }
 
+    pub fn queue_retranscription(&self, id: &str) -> Result<Meeting> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE meetings SET status='queued',error=NULL
+             WHERE id=?1 AND (status='ready' OR (status='failed' AND segments != '[]'))
+             AND NOT EXISTS (SELECT 1 FROM speaker_runs WHERE meeting_id=?1 AND status IN ('queued','running'))",
+            [id],
+        )?;
+        if updated == 0 {
+            return Err("처리가 완료되었거나 기존 전사문이 있는 회의를 선택해 주세요. 진행 중인 작업은 먼저 끝나야 합니다.".into());
+        }
+        let meeting = tx.query_row(&format!("{SELECT} WHERE id=?1"), [id], read_meeting)?;
+        tx.commit()?;
+        Ok(meeting)
+    }
+
     pub fn begin_transcription(&self, id: &str) -> Result<bool> {
         let updated = self.connect()?.execute(
             "UPDATE meetings SET status='transcribing' WHERE id=?1 AND status='queued'",
@@ -561,8 +600,40 @@ impl Store {
         duration: f64,
         auto_separate: bool,
     ) -> Result<Option<Meeting>> {
+        self.write_transcript(
+            id,
+            segments,
+            duration,
+            auto_separate,
+            TranscriptMode::Resume,
+        )
+    }
+
+    pub fn write_transcript(
+        &self,
+        id: &str,
+        segments: &[Segment],
+        duration: f64,
+        auto_separate: bool,
+        mode: TranscriptMode,
+    ) -> Result<Option<Meeting>> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if mode == TranscriptMode::Replace {
+            if segments.is_empty() {
+                return Err("새 전사 결과가 비어 기존 전사문을 유지했습니다.".into());
+            }
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND status='transcribing')",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !active {
+                return Ok(None);
+            }
+            // Speaker assignments refer to the old segment IDs, including manual edits.
+            tx.execute("DELETE FROM speaker_runs WHERE meeting_id=?1", [id])?;
+        }
         let updated = tx.execute(
             "UPDATE meetings SET segments=?2,duration=?3,status='ready',error=NULL WHERE id=?1",
             params![id, serde_json::to_string(segments)?, duration],
@@ -1048,6 +1119,91 @@ mod tests {
     }
 
     #[test]
+    fn ready_recording_with_empty_transcript_can_be_retranscribed() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let store = Store::new(scratch.path().join("state"))?;
+        let source = scratch.path().join("silent.wav");
+        fs::write(&source, "original")?;
+        let meeting = store.import_audio(&source, "queued")?;
+        store.save_transcript(&meeting.id, &[], 1.0, false)?;
+        let queued = store.queue_retranscription(&meeting.id)?;
+        assert_eq!(queued.status, "queued");
+        assert!(queued.segments.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retranscription_keeps_edits_until_a_complete_replacement() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let store = Store::new(scratch.path().join("app-data"))?;
+        let source = scratch.path().join("source.wav");
+        fs::write(&source, "original")?;
+        let id = store.import_audio(&source, "queued")?.id;
+        let previous = Segment {
+            id: 1,
+            start: 0.0,
+            end: 1.0,
+            text: "수정한 내용".into(),
+        };
+        store.save_transcript(&id, &[previous], 1.0, true)?;
+        assert!(store.queue_retranscription(&id).is_err()); // speaker job queued
+        store.save_speakers(
+            &id,
+            &SpeakerLabels {
+                speakers: BTreeMap::from([(2, "직접 지정".into())]),
+                assignments: BTreeMap::from([(1, 2)]),
+                manually_edited: true,
+                ..SpeakerLabels::default()
+            },
+        )?;
+        store.save_note(&id, "메모")?;
+
+        store.queue_retranscription(&id)?;
+        assert!(store.queue_retranscription(&id).is_err());
+        assert!(store.begin_transcription(&id)?);
+        assert!(store.queue_speakers(&id)?.is_none());
+        assert!(store
+            .write_transcript(&id, &[], 1.0, true, TranscriptMode::Replace)
+            .is_err());
+        store.fail(&id, "재전사 실패")?;
+        let old = store.list()?.remove(0);
+        assert_eq!(old.status, "failed");
+        assert_eq!(old.segments[0].text, "수정한 내용");
+        assert_eq!(old.diarization.labels.speakers[&2], "직접 지정");
+
+        store.queue_retranscription(&id)?;
+        assert!(store.begin_transcription(&id)?);
+        let concurrent = Store::new(scratch.path().join("app-data"))?;
+        assert_eq!(concurrent.list()?[0].status, "transcribing");
+        assert!(concurrent.queue_retranscription(&id).is_err());
+        drop(concurrent);
+        drop(store);
+        let store = Store::new(scratch.path().join("app-data"))?; // interrupted before commit
+        let recovered = store.list()?.remove(0);
+        assert_eq!(recovered.status, "ready");
+        assert_eq!(recovered.segments[0].text, "수정한 내용");
+        assert!(recovered.diarization.labels.manually_edited);
+
+        store.queue_retranscription(&id)?;
+        assert!(store.begin_transcription(&id)?);
+        let fresh = Segment {
+            id: 1,
+            start: 0.0,
+            end: 1.0,
+            text: "새 전사".into(),
+        };
+        let replaced = store
+            .write_transcript(&id, &[fresh], 1.0, true, TranscriptMode::Replace)?
+            .expect("new speaker job");
+        assert_eq!(replaced.segments[0].text, "새 전사");
+        assert_eq!(replaced.note, "메모");
+        assert_eq!(replaced.diarization.status.as_deref(), Some("queued"));
+        assert!(replaced.diarization.labels.assignments.is_empty());
+        assert!(replaced.diarization.labels.speakers.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn edits_meeting_title_and_transcript_atomically() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let store = Store::new(scratch.path().join("app-data"))?;
@@ -1223,6 +1379,7 @@ mod tests {
             [&meeting.id],
         )?;
 
+        drop(store);
         let reopened = Store::new(root)?;
         let result = reopened.list()?.remove(0);
         assert_eq!(result.status, "ready");

@@ -149,7 +149,7 @@ fn run_import_cli(
             .processing_progress
             .iter()
             .find(|p| p.meeting_id == meeting.id)
-            .map(|p| p.percent);
+            .and_then(|p| p.phase.percent());
 
         if state_label != last_status || pct != last_percent {
             match (current.status.as_str(), diarization_status, pct) {

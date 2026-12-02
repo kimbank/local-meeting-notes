@@ -28,7 +28,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -235,7 +235,12 @@ pub enum Modal {
         error: Option<String>,
     },
     ConfirmQuitRecording,
-    TranscribeRecording { meeting_id: String },
+    TranscribeRecording {
+        meeting_id: String,
+    },
+    ConfirmRetranscribe {
+        meeting_id: String,
+    },
     MeetingNote(NoteModalState),
     EditTitle {
         meeting_id: String,
@@ -267,6 +272,7 @@ pub enum UiAction {
     OpenSpeaker,
     RetrySpeakers,
     RetryOrStart,
+    Retranscribe,
     DeleteMeeting,
     PlaySelectedTurn,
     TogglePlayback,
@@ -370,6 +376,7 @@ pub struct AppState {
     pub last_player_rev: u64,
     pub regions: LayoutRegions,
     pub setup_rx: Option<Receiver<SetupEvent>>,
+    pending_retranscriptions: BTreeSet<String>,
 }
 
 impl AppState {
@@ -409,6 +416,7 @@ impl AppState {
             last_player_rev,
             regions: LayoutRegions::default(),
             setup_rx: None,
+            pending_retranscriptions: BTreeSet::new(),
         })
     }
 
@@ -492,6 +500,31 @@ impl AppState {
     pub fn refresh_overview(&mut self) {
         match self.workspace.overview() {
             Ok(overview) => {
+                let mut notices = Vec::new();
+                let mut failed = false;
+                self.pending_retranscriptions.retain(|id| {
+                    let Some(meeting) = overview.meetings.iter().find(|meeting| &meeting.id == id)
+                    else {
+                        return false;
+                    };
+                    match meeting.status.as_str() {
+                        "queued" | "transcribing" => return true,
+                        "ready" => notices.push(format!("{} · 재전사 완료", meeting.title)),
+                        "failed" => {
+                            failed = true;
+                            let reason = meeting.error.as_deref().unwrap_or("처리 오류");
+                            notices.push(format!(
+                                "{} · 재전사 실패 ({reason}). 기존 전사문을 보관했습니다.",
+                                meeting.title
+                            ));
+                        }
+                        _ => {}
+                    }
+                    false
+                });
+                if !notices.is_empty() {
+                    self.show_toast(notices.join(" / "), failed);
+                }
                 self.overview = overview;
                 if let Some(active) = &self.active_id {
                     if !self.overview.meetings.iter().any(|m| &m.id == active) {
@@ -690,6 +723,7 @@ impl AppState {
             UiAction::OpenSpeaker => self.open_speaker_modal(),
             UiAction::RetrySpeakers => self.retry_speakers(),
             UiAction::RetryOrStart => self.retry_or_start_selected(),
+            UiAction::Retranscribe => self.request_transcription(),
             UiAction::DeleteMeeting => self.open_delete_modal(),
             UiAction::PlaySelectedTurn => self.play_selected_turn(),
             UiAction::TogglePlayback => self.toggle_playback(),
@@ -922,7 +956,17 @@ impl AppState {
                     separator_before: false,
                 });
             }
-            if matches!(meeting.status.as_str(), "waiting" | "failed") {
+            if meeting.status == "ready"
+                || (meeting.status == "failed" && !meeting.segments.is_empty())
+            {
+                items.push(ContextMenuItem {
+                    label: "원본 다시 전사…",
+                    shortcut: Some("Shift+P"),
+                    action: UiAction::Retranscribe,
+                    destructive: false,
+                    separator_before: false,
+                });
+            } else if matches!(meeting.status.as_str(), "waiting" | "failed") {
                 items.push(ContextMenuItem {
                     label: "전체 원본 전사",
                     shortcut: Some(if meeting.status == "waiting" { "P" } else { "R" }),
@@ -1475,9 +1519,13 @@ impl AppState {
             KeyCode::Char('n') => self.execute_action(UiAction::OpenNote),
             KeyCode::Char('t') => self.execute_action(UiAction::EditTitle),
             KeyCode::Char('e') => self.execute_action(UiAction::EditTranscript),
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.execute_action(UiAction::Retranscribe)
+            }
             KeyCode::Char('p') => self.execute_action(UiAction::OpenSpeaker),
             KeyCode::Char('a') => self.execute_action(UiAction::RetrySpeakers),
-            KeyCode::Char('R') | KeyCode::Char('P') => self.execute_action(UiAction::RetryOrStart),
+            KeyCode::Char('P') => self.execute_action(UiAction::Retranscribe),
+            KeyCode::Char('R') => self.execute_action(UiAction::RetryOrStart),
             KeyCode::Char('d')
                 if self.focus == Focus::Detail
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -1896,6 +1944,10 @@ impl AppState {
                     (Modal::ConfirmDelete { id, error, .. }, ModalClick::ConfirmDeleteYes) => {
                         keep = self.submit_confirm_delete(id, error);
                     }
+                    (Modal::ConfirmRetranscribe { meeting_id }, ModalClick::ConfirmPrimary) => {
+                        self.enqueue_retranscription(meeting_id);
+                        keep = false;
+                    }
                     (Modal::TranscribeRecording { meeting_id }, ModalClick::ConfirmPrimary) => {
                         self.enqueue_transcription(meeting_id);
                         keep = false;
@@ -2025,6 +2077,14 @@ impl AppState {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
                     keep = false;
                 }
+                _ => {}
+            },
+            Modal::ConfirmRetranscribe { meeting_id } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    self.enqueue_retranscription(meeting_id);
+                    keep = false;
+                }
+                KeyCode::Esc | KeyCode::Char('n') => keep = false,
                 _ => {}
             },
             Modal::TranscribeRecording { meeting_id } => match key.code {
@@ -2677,12 +2737,53 @@ impl AppState {
         }
     }
 
+    fn request_transcription(&mut self) {
+        let Some(meeting) = self.selected_meeting() else {
+            self.show_toast("먼저 전사할 회의를 선택하세요.", true);
+            return;
+        };
+        let id = meeting.id.clone();
+        match meeting.status.as_str() {
+            "recording" => self.show_toast("녹음을 저장한 뒤 전사를 시작할 수 있습니다.", true),
+            "queued" | "transcribing" => {
+                self.show_toast("이 회의는 전사 대기 중이거나 전사 중입니다.", false)
+            }
+            "ready" | "failed"
+                if matches!(
+                    meeting.diarization.status.as_deref(),
+                    Some("queued" | "running")
+                ) =>
+            {
+                self.show_toast(
+                    "이 회의의 참여자 분리가 끝나면 다시 전사할 수 있습니다.",
+                    false,
+                );
+            }
+            "ready" | "failed" if meeting.status == "ready" || !meeting.segments.is_empty() => {
+                self.modal = Some(Modal::ConfirmRetranscribe { meeting_id: id });
+            }
+            "waiting" | "failed" => self.enqueue_transcription(&id),
+            _ => self.show_toast("현재 상태에서 전사를 시작할 수 없습니다.", true),
+        }
+    }
+
+    fn enqueue_retranscription(&mut self, meeting_id: &str) {
+        match self.workspace.retranscribe(meeting_id) {
+            Ok(()) => {
+                self.pending_retranscriptions.insert(meeting_id.to_owned());
+                self.show_toast("원본 재전사를 대기열에 추가했습니다.", false);
+                self.refresh_overview();
+            }
+            Err(err) => self.show_toast(err.to_string(), true),
+        }
+    }
+
     fn retry_or_start_selected(&mut self) {
         let Some(meeting) = self.selected_meeting().cloned() else {
             return;
         };
         if matches!(meeting.status.as_str(), "waiting" | "failed") {
-            self.enqueue_transcription(&meeting.id);
+            self.request_transcription();
         } else if meeting.diarization.status.as_deref() == Some("failed") {
             self.retry_speakers();
         }
@@ -2776,7 +2877,10 @@ impl AppState {
         default_browse_dir()
     }
 
-    pub fn active_processing_percent(&self, meeting: &Meeting) -> Option<u8> {
+    fn active_processing(
+        &self,
+        meeting: &Meeting,
+    ) -> Option<&crate::workspace::ProcessingProgress> {
         let stage = if meeting.status == "transcribing" {
             crate::workspace::ProcessingStage::Transcript
         } else if meeting.diarization.status.as_deref() == Some("running") {
@@ -2788,7 +2892,29 @@ impl AppState {
             .processing_progress
             .iter()
             .find(|p| p.meeting_id == meeting.id && p.stage == stage)
-            .map(|p| p.percent)
+    }
+
+    pub fn active_processing_percent(&self, meeting: &Meeting) -> Option<u8> {
+        self.active_processing(meeting)?.phase.percent()
+    }
+
+    pub fn active_processing_detail(&self, meeting: &Meeting) -> Option<String> {
+        use crate::pipeline::JobProgress;
+        let job = self.active_processing(meeting)?;
+        let label = match job.phase {
+            JobProgress::Preparing => "준비",
+            JobProgress::ConvertingAudio => "오디오 변환",
+            JobProgress::StartingEngine => "Whisper 시작",
+            JobProgress::Inference(_) => "Whisper",
+            JobProgress::CheckingRepeats => "반복 구간 재확인",
+            JobProgress::Saving => "결과 저장",
+        };
+        let elapsed = job.started.elapsed().as_secs();
+        Some(format!(
+            "{label} · {}:{:02} 경과",
+            elapsed / 60,
+            elapsed % 60
+        ))
     }
 
     pub fn setup_needed(&self) -> bool {
@@ -2975,6 +3101,11 @@ pub fn run_tui(workspace: Arc<Workspace>) -> Result<()> {
             && last_tick_refresh.elapsed() >= Duration::from_millis(500)
         {
             app.refresh_overview();
+            last_tick_refresh = Instant::now();
+            needs_draw = true;
+        } else if !app.overview.processing_progress.is_empty()
+            && last_tick_refresh.elapsed() >= Duration::from_secs(1)
+        {
             last_tick_refresh = Instant::now();
             needs_draw = true;
         }
