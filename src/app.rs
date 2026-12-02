@@ -30,6 +30,7 @@ use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver},
@@ -339,6 +340,7 @@ pub struct LayoutRegions {
     pub player_total_secs: f64,
     pub meeting_rows: Vec<(u16, String)>,
     pub turn_rows: Vec<(u16, u16, usize, f64)>,
+    pub turn_lines: Vec<Range<usize>>,
     pub buttons: Vec<(Rect, UiAction)>,
     pub modal_rect: Rect,
     pub modal_hits: Vec<(Rect, ModalClick)>,
@@ -1423,7 +1425,7 @@ impl AppState {
                     self.move_meeting_selection(-1);
                     true
                 } else if rect_contains(self.regions.detail_area, col, row) {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(3);
+                    self.scroll_detail(-3);
                     true
                 } else {
                     false
@@ -1435,7 +1437,7 @@ impl AppState {
                     self.move_meeting_selection(1);
                     true
                 } else if rect_contains(self.regions.detail_area, col, row) {
-                    self.detail_scroll = self.detail_scroll.saturating_add(3);
+                    self.scroll_detail(3);
                     true
                 } else {
                     false
@@ -1481,6 +1483,7 @@ impl AppState {
             return;
         }
 
+        let page_height = self.regions.detail_body.height as isize;
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') | KeyCode::F(1) => self.execute_action(UiAction::OpenHelp),
@@ -1530,7 +1533,7 @@ impl AppState {
                 if self.focus == Focus::Detail
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.detail_scroll = self.detail_scroll.saturating_add(10);
+                self.scroll_detail((page_height / 2).max(1));
             }
             KeyCode::Char('d') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.execute_action(UiAction::DeleteMeeting);
@@ -1554,26 +1557,22 @@ impl AppState {
                 Focus::Sidebar => self.move_meeting_selection(-1),
                 Focus::Detail => self.move_turn_selection(-1),
             },
-            KeyCode::Char('g') if self.focus == Focus::Detail => {
+            KeyCode::Char('g') | KeyCode::Home if self.focus == Focus::Detail => {
                 self.selected_turn_idx = 0;
                 self.detail_scroll = 0;
             }
-            KeyCode::Char('G') if self.focus == Focus::Detail => {
-                if let Some(meeting) = self.selected_meeting().cloned() {
-                    let count = self.current_turns(&meeting).len();
-                    if count > 0 {
-                        self.selected_turn_idx = count - 1;
-                    }
-                }
+            KeyCode::Char('G') | KeyCode::End if self.focus == Focus::Detail => {
+                self.scroll_detail(isize::MAX);
+                self.selected_turn_idx = self.regions.turn_lines.len().saturating_sub(1);
             }
             KeyCode::Char('u')
                 if self.focus == Focus::Detail
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                self.scroll_detail(-(page_height / 2).max(1));
             }
-            KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
-            KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
+            KeyCode::PageUp => self.scroll_detail(-page_height),
+            KeyCode::PageDown => self.scroll_detail(page_height),
             KeyCode::Enter => match self.focus {
                 Focus::Sidebar => self.focus = Focus::Detail,
                 Focus::Detail => self.execute_action(UiAction::PlaySelectedTurn),
@@ -2459,17 +2458,40 @@ impl AppState {
         self.select_meeting(next_id);
     }
 
+    fn scroll_detail(&mut self, delta: isize) {
+        let turns = &self.regions.turn_lines;
+        let Some(last) = turns.last() else { return };
+        let height = usize::from(self.regions.detail_body.height);
+        self.detail_scroll = self
+            .detail_scroll
+            .saturating_add_signed(delta)
+            .min(last.end.saturating_sub(height));
+
+        // Keep keyboard actions on a visible turn when paging or using the wheel.
+        let first_visible = turns.partition_point(|lines| lines.end <= self.detail_scroll);
+        let after_visible = turns.partition_point(|lines| lines.start < self.detail_scroll + height);
+        if first_visible < after_visible {
+            self.selected_turn_idx = self.selected_turn_idx.clamp(first_visible, after_visible - 1);
+        }
+    }
+
     fn move_turn_selection(&mut self, delta: isize) {
-        let Some(meeting) = self.selected_meeting().cloned() else {
-            return;
-        };
-        let count = self.current_turns(&meeting).len();
-        if count == 0 {
-            self.selected_turn_idx = 0;
+        let turns = &self.regions.turn_lines;
+        if turns.is_empty() {
             return;
         }
-        self.selected_turn_idx =
-            (self.selected_turn_idx as isize + delta).clamp(0, (count - 1) as isize) as usize;
+        let next = self.selected_turn_idx.saturating_add_signed(delta).min(turns.len() - 1);
+        if next == self.selected_turn_idx {
+            return;
+        }
+        self.selected_turn_idx = next;
+        let target = &turns[self.selected_turn_idx];
+        let height = usize::from(self.regions.detail_body.height);
+        if target.start < self.detail_scroll || target.len() >= height {
+            self.detail_scroll = target.start;
+        } else if target.end > self.detail_scroll + height {
+            self.detail_scroll = target.end - height;
+        }
     }
 
     fn import_file_path(&mut self, path: &Path) {

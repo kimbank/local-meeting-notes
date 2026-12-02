@@ -12,7 +12,10 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, Gauge, List, ListItem, Paragraph, Scrollbar,
+        ScrollbarState, Wrap,
+    },
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -1108,7 +1111,7 @@ fn draw_detail_body(
         }
         let total = lines.len();
         let scroll = total.saturating_sub(usize::from(area.height));
-        frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
+        frame.render_widget(Paragraph::new(lines.split_off(scroll)), area);
         return;
     }
 
@@ -1213,6 +1216,10 @@ fn draw_detail_body(
     } else {
         area
     };
+    if area.is_empty() {
+        return;
+    }
+    app.regions.detail_body = area;
     let turns = app.current_turns(meeting);
     if turns.is_empty() {
         frame.render_widget(
@@ -1237,9 +1244,8 @@ fn draw_detail_body(
         None
     };
 
-    let width = usize::from(area.width.saturating_sub(3)).max(12);
+    let width = usize::from(area.width.saturating_sub(3)).max(1);
     let mut rendered_lines: Vec<Line<'static>> = Vec::new();
-    let mut turn_line_bounds: Vec<(usize, usize, usize, f64)> = Vec::new();
 
     for (turn_idx, turn) in turns.iter().enumerate() {
         let is_selected = turn_idx == app.selected_turn_idx && app.focus == Focus::Detail;
@@ -1259,6 +1265,9 @@ fn draw_detail_body(
             Style::default()
         };
 
+        if turn_idx > 0 {
+            rendered_lines.push(Line::from(""));
+        }
         let start_line = rendered_lines.len();
         let speaker_name = turn
             .speaker
@@ -1301,37 +1310,35 @@ fn draw_detail_body(
             active_fg,
         );
         rendered_lines.extend(body_lines);
-        let end_line = rendered_lines.len().saturating_sub(1);
-        turn_line_bounds.push((start_line, end_line, turn_idx, turn.start_segment.start));
-        rendered_lines.push(Line::from(""));
+        app.regions.turn_lines.push(start_line..rendered_lines.len());
     }
 
-    let view_h = usize::from(area.height);
-    if let Some(&(t_start, t_end, _, _)) = turn_line_bounds.get(app.selected_turn_idx) {
-        if t_start < app.detail_scroll {
-            app.detail_scroll = t_start;
-        } else if t_end >= app.detail_scroll + view_h {
-            app.detail_scroll = t_end + 1 - view_h.min(t_end + 1);
-        }
-    }
-    let max_scroll = rendered_lines.len().saturating_sub(view_h);
+    let height = usize::from(area.height);
+    let max_scroll = rendered_lines.len().saturating_sub(height);
     app.detail_scroll = app.detail_scroll.min(max_scroll);
-
-    for (start_l, end_l, tidx, start_secs) in turn_line_bounds {
-        if end_l < app.detail_scroll || start_l >= app.detail_scroll + view_h {
-            continue;
+    let viewport = app.detail_scroll..app.detail_scroll + height;
+    for (idx, lines) in app.regions.turn_lines.iter().enumerate() {
+        let start = lines.start.max(viewport.start);
+        let end = lines.end.min(viewport.end);
+        if start < end {
+            let y = area.y + (start - viewport.start) as u16;
+            let last_y = area.y + (end - 1 - viewport.start) as u16;
+            app.regions.turn_rows.push((y, last_y, idx, turns[idx].start_segment.start));
         }
-        let vis_start = area.y + start_l.saturating_sub(app.detail_scroll) as u16;
-        let vis_end = area.y + (end_l.saturating_sub(app.detail_scroll) as u16).min(area.height - 1);
-        app.regions
-            .turn_rows
-            .push((vis_start, vis_end, tidx, start_secs));
     }
 
-    frame.render_widget(
-        Paragraph::new(rendered_lines).scroll((app.detail_scroll as u16, 0)),
-        area,
-    );
+    let visible: Vec<_> = rendered_lines.into_iter().skip(viewport.start).take(height).collect();
+    frame.render_widget(Paragraph::new(visible), area);
+    if max_scroll > 0 {
+        let scrollbar = Scrollbar::default()
+            .begin_symbol(None)
+            .end_symbol(None)
+            .style(Style::default().fg(Color::DarkGray));
+        let mut state = ScrollbarState::new(max_scroll + 1)
+            .position(viewport.start)
+            .viewport_content_length(height);
+        frame.render_stateful_widget(scrollbar, area, &mut state);
+    }
 }
 
 fn build_segment_wrapped_lines(
@@ -2808,7 +2815,8 @@ fn draw_help_modal(
         Line::from("  드래그 / [ / ]    경계선 드래그 또는 [ / ] 로 목록 폭 조절 (= 초기화 · \\ 접기)"),
         Line::from("  우클릭 / x        회의·발언 컨텍스트 메뉴 열기 (상단·헤더·재생바 클릭 지원)"),
         Line::from("  /                 회의 제목 검색"),
-        Line::from("  g / G / Ctrl+u/d  전사문 맨 위 / 맨 아래 / 반 페이지 스크롤"),
+        Line::from("  g / G             전사문 처음 / 끝 (Home / End) · PgUp / PgDn 한 페이지"),
+        Line::from("  Ctrl+u / Ctrl+d   전사문 반 페이지 위 / 아래"),
         Line::from(""),
         Line::from(Span::styled(
             "녹음 및 가져오기",
@@ -2973,6 +2981,117 @@ mod tests {
 
         let app = AppState::new(workspace)?;
         Ok((temp, app))
+    }
+
+    fn body_text(terminal: &Terminal<TestBackend>, area: Rect) -> String {
+        let buffer = terminal.backend().buffer();
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn long_transcript_pages_and_wheel_reach_the_last_meeting_segment() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        const LAST: usize = 476;
+        let meeting = &mut app.overview.meetings[0];
+        meeting.segments = (0..=LAST)
+            .map(|id| {
+                let start = (39 * 60 + 4) as f64 * id as f64 / LAST as f64;
+                Segment {
+                    id,
+                    start,
+                    end: start + 1.0,
+                    text: format!("발언 row{id:03}"),
+                }
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(90, 24))?;
+        terminal.draw(|f| draw(f, &mut app))?;
+        let body = app.regions.detail_body;
+        let height = usize::from(body.height);
+        assert!(body_text(&terminal, body).contains("row000"));
+
+        app.handle_event(key(KeyCode::PageDown));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, height);
+        assert!(!body_text(&terminal, body).contains("row000"));
+        app.handle_event(mouse(MouseEventKind::ScrollDown, body.x + 2, body.y + 1));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, height + 3);
+        let visible = body_text(&terminal, body);
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, height + 3);
+        // The hover style can update after scrolling, but the same text stays visible.
+        assert_eq!(visible.replace('┆', " "), body_text(&terminal, body).replace('┆', " "));
+        app.handle_event(mouse(MouseEventKind::ScrollUp, body.x + 2, body.y + 1));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, height);
+        app.handle_event(key(KeyCode::PageUp));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, 0);
+
+        for _ in 0..=LAST {
+            app.handle_event(mouse(MouseEventKind::ScrollDown, body.x + 2, body.y + 1));
+        }
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert!(body_text(&terminal, body).contains("row476"));
+        app.handle_event(key(KeyCode::PageUp));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert!(!body_text(&terminal, body).contains("row476"));
+        app.handle_event(key(KeyCode::Tab));
+        app.handle_event(key(KeyCode::Char('G')));
+        terminal.draw(|f| draw(f, &mut app))?;
+        let last_page = body_text(&terminal, body);
+        assert!(last_page.contains("row476") && last_page.contains("39:04"));
+        assert_eq!(app.selected_turn_idx, LAST);
+        let previous = app.regions.turn_rows.iter().find(|r| r.2 == LAST - 1).unwrap().0;
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), body.x + 2, previous));
+        assert_eq!(app.selected_turn_idx, LAST - 1);
+        app.handle_event(key(KeyCode::Down));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.selected_turn_idx, LAST);
+        assert!(body_text(&terminal, body).contains("row476"));
+        app.handle_event(key(KeyCode::Home));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert!(body_text(&terminal, body).contains("row000"));
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_turn_longer_than_a_page_stays_at_the_requested_line() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        app.overview.meetings[0].segments[1].text =
+            format!("START {} FINISH", "긴 한국어 발언을 이어갑니다. ".repeat(100));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|f| draw(f, &mut app))?;
+        let body = app.regions.detail_body;
+        app.handle_event(key(KeyCode::Tab));
+        app.handle_event(key(KeyCode::Down));
+        terminal.draw(|f| draw(f, &mut app))?;
+        let start = app.detail_scroll;
+        assert!(body_text(&terminal, body).contains("START"));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)));
+        terminal.draw(|f| draw(f, &mut app))?;
+        let half = usize::from(body.height) / 2;
+        assert_eq!(app.detail_scroll, start + half);
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, start + half);
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert_eq!(app.detail_scroll, start);
+        app.handle_event(key(KeyCode::End));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert!(body_text(&terminal, body).contains("FINISH"));
+        app.handle_event(key(KeyCode::Down));
+        terminal.draw(|f| draw(f, &mut app))?;
+        assert!(body_text(&terminal, body).contains("FINISH"));
+        Ok(())
     }
 
     #[test]
