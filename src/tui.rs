@@ -746,7 +746,7 @@ fn draw_detail(
                 )),
                 Line::from(""),
                 Line::from("• M4A, MP3 또는 WAV 파일 가져오기 (터미널로 파일 드래그 가능)"),
-                Line::from("• 마이크 녹음 시작 (실시간 임시 전사 + 종료 후 화자 분리)"),
+                Line::from("• 마이크 녹음 시작 (임시 전사 미리보기)"),
                 Line::from("• 필요한 실행 엔진과 로컬 모델 자동 설치"),
             ])
             .wrap(Wrap { trim: false }),
@@ -876,7 +876,7 @@ fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, 
         "recording" => {
             if app.overview.recording_status == "recording" {
                 meta_spans.push(Span::styled(
-                    "  │  실시간 전사중 · 녹음 종료 후 참여자를 구분합니다",
+                    "  │  녹음 중 · 임시 전사 미리보기",
                     Style::default().fg(Color::Rgb(248, 113, 113)),
                 ));
             } else {
@@ -887,7 +887,7 @@ fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, 
             }
         }
         "waiting" => meta_spans.push(Span::styled(
-            "  │  처리 대기 ([P] 전사 시작)",
+            "  │  원본 저장됨 ([P] 전체 전사)",
             Style::default().fg(Color::Yellow),
         )),
         "queued" => meta_spans.push(Span::styled(
@@ -991,7 +991,7 @@ fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, 
     } else {
         if matches!(meeting.status.as_str(), "waiting" | "failed") {
             let label = if meeting.status == "waiting" {
-                "[P] 전사시작"
+                "[P] 전체 전사"
             } else {
                 "[R] 재시도"
             };
@@ -1132,7 +1132,7 @@ fn draw_detail_body(
         if area.height >= 3 {
             let btn_row = Rect::new(area.x, area.y + 2, area.width, 1);
             let chips = [
-                Chip::new("[P] 전사 시작", UiAction::RetryOrStart),
+                Chip::new("[P] 전체 원본 전사", UiAction::RetryOrStart),
                 Chip::new("[m] 모델 파일 지정", UiAction::PickWhisperModel),
                 Chip::new("[D] 자동 다운로드", UiAction::StartSetup),
             ];
@@ -1396,7 +1396,7 @@ fn draw_bottom_bar(frame: &mut Frame, app: &mut AppState, area: Rect) {
             rec_cols[0],
         );
         let rec_chips = [Chip::destructive(
-            "[r] 녹음 종료 및 확정 전사 시작",
+            "[r] 녹음 종료 및 저장",
             UiAction::ToggleRecording,
         )];
         render_chip_row(
@@ -1754,6 +1754,41 @@ fn draw_modal(frame: &mut Frame, app: &mut AppState, modal: &Modal, area: Rect) 
                     active_fg,
                     &mut app.regions.modal_hits,
                 );
+            }
+        }
+        Modal::TranscribeRecording { .. } => {
+            let popup = centered_rect(75, 64, 36, 9, area);
+            app.regions.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(accent))
+                .title(" 녹음 저장 완료 ");
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            frame.render_widget(
+                Paragraph::new("저장한 원본 전체를 지금 전사할까요? 나중에 회의를 선택해 P를 눌러도 됩니다.")
+                    .wrap(Wrap { trim: false }),
+                Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(2)),
+            );
+            let chips = [
+                Chip::new("[Enter] 지금 전사", ModalClick::ConfirmPrimary),
+                Chip::subtle("[Esc] 나중에", ModalClick::CloseModal),
+            ];
+            if inner.height >= 2 {
+                for (i, chip) in chips.iter().enumerate() {
+                    let y = inner.bottom() - 2 + i as u16;
+                    render_chip_row(
+                        frame,
+                        Rect::new(inner.x, y, inner.width, 1),
+                        std::slice::from_ref(chip),
+                        false,
+                        hover,
+                        accent,
+                        active_fg,
+                        &mut app.regions.modal_hits,
+                    );
+                }
             }
         }
         Modal::ConfirmQuitRecording => {
@@ -2370,9 +2405,6 @@ fn draw_settings_modal(
         .push((chunks[1], ModalClick::SettingsSection(SettingsSection::Language)));
     app.regions
         .modal_hits
-        .push((chunks[2], ModalClick::SettingsSection(SettingsSection::Prompt)));
-    app.regions
-        .modal_hits
         .push((chunks[3], ModalClick::SettingsSection(SettingsSection::Models)));
 
     // Section 1: Accent palette
@@ -2480,46 +2512,36 @@ fn draw_settings_modal(
     }
     frame.render_widget(Paragraph::new(Line::from(lang_spans)), lang_inner);
 
-    // Section 3: Summary prompt
-    let prompt_border = if settings.section == SettingsSection::Prompt {
-        accent
-    } else {
-        Color::DarkGray
-    };
-    let prompt_block = Block::default()
+    let editing_prompt = settings.section == SettingsSection::Prompt;
+    let editing_glossary = settings.section == SettingsSection::Glossary;
+    let active_editor = if editing_prompt { SettingsSection::Prompt } else { SettingsSection::Glossary };
+    app.regions.modal_hits.push((chunks[2], ModalClick::SettingsSection(active_editor)));
+    let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(prompt_border))
-        .title(" 3. 요약 프롬프트 ");
-    let prompt_inner = prompt_block.inner(chunks[2]);
-    frame.render_widget(prompt_block, chunks[2]);
-    let prompt_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(2), Constraint::Length(1)])
-        .split(prompt_inner);
-
-    let mut prompt_editor = settings.prompt_editor.clone();
-    let (p_lines, px, py) =
-        prompt_editor.render_lines_and_cursor(prompt_rows[0].width, prompt_rows[0].height);
-    frame.render_widget(
-        Paragraph::new(Text::from(p_lines.into_iter().map(Line::from).collect::<Vec<_>>())),
-        prompt_rows[0],
-    );
-    render_chip_row(
-        frame,
-        prompt_rows[1],
-        &[
-            Chip::new("[Ctrl+S] 저장", ModalClick::SettingsSavePrompt),
-            Chip::subtle("[Ctrl+D] 기본값 복원", ModalClick::SettingsResetPrompt),
-        ],
-        false,
-        hover,
-        accent,
-        active_fg,
-        &mut app.regions.modal_hits,
-    );
-    if settings.section == SettingsSection::Prompt {
-        frame.set_cursor_position(Position::new(prompt_rows[0].x + px, prompt_rows[0].y + py));
+        .border_style(Style::default().fg(if editing_prompt || editing_glossary { accent } else { Color::DarkGray }))
+        .title(if editing_prompt { " 3. 요약 프롬프트 " } else { " 3. 전사 용어 사전 · 한 줄에 한 용어 " });
+    let inner_editor = block.inner(chunks[2]);
+    frame.render_widget(block, chunks[2]);
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner_editor);
+    let mut editor = if editing_prompt { settings.prompt_editor.clone() } else { settings.glossary_editor.clone() };
+    let (lines, x, y) = editor.render_lines_and_cursor(rows[0].width, rows[0].height);
+    frame.render_widget(Paragraph::new(Text::from(lines.into_iter().map(Line::from).collect::<Vec<_>>())), rows[0]);
+    if editing_prompt || editing_glossary {
+        frame.set_cursor_position(Position::new(rows[0].x + x, rows[0].y + y));
     }
+    let buttons = if editing_prompt {
+        vec![
+            Chip::new("[Ctrl+S] 저장", ModalClick::SettingsSavePrompt),
+            Chip::subtle("용어 사전", ModalClick::SettingsSection(SettingsSection::Glossary)),
+            Chip::subtle("[Ctrl+D] 기본값 복원", ModalClick::SettingsResetPrompt),
+        ]
+    } else {
+        vec![
+            Chip::new("[Ctrl+S] 저장", ModalClick::SettingsSaveGlossary),
+            Chip::subtle("요약 프롬프트", ModalClick::SettingsSection(SettingsSection::Prompt)),
+        ]
+    };
+    render_chip_row(frame, rows[1], &buttons, false, hover, accent, active_fg, &mut app.regions.modal_hits);
 
     // Section 4: Config, Engines & Models
     let models_border = if settings.section == SettingsSection::Models {
@@ -2879,6 +2901,21 @@ mod tests {
     }
 
     #[test]
+    fn glossary_can_be_pasted_saved_and_reopened_in_settings() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        app.handle_event(key(KeyCode::Char('S')));
+        app.handle_event(key(KeyCode::Tab));
+        app.handle_event(key(KeyCode::Tab));
+        app.handle_event(Event::Paste("Sotes\nOG 이미지".into()));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+        app.handle_event(key(KeyCode::Esc));
+        app.handle_event(key(KeyCode::Char('S')));
+        let Some(Modal::Settings(settings)) = &app.modal else { panic!("expected settings") };
+        assert_eq!(settings.glossary_editor.text(), "Sotes\nOG 이미지");
+        Ok(())
+    }
+
+    #[test]
     fn renders_korean_meetings_and_modals_without_panics() -> crate::Result<()> {
         let (_temp, mut app) = sample_app()?;
         for (w, h) in [(80, 24), (130, 40)] {
@@ -2901,6 +2938,28 @@ mod tests {
             terminal.draw(|frame| draw(frame, &mut app))?;
             app.modal = None;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_recording_can_be_deferred_then_transcribed_from_its_action() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = Workspace::open(RuntimeConfig::for_test(temp.path().to_owned()))?;
+        let meeting = workspace.store.create_recording("녹음")?;
+        workspace.store.finish_recording(&meeting.id, 12.0)?;
+        let mut app = AppState::new(workspace)?;
+        app.modal = Some(Modal::TranscribeRecording { meeting_id: meeting.id });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert!(app.regions.modal_hits.iter().any(|(_, hit)| *hit == ModalClick::ConfirmPrimary));
+        app.handle_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.selected_meeting().unwrap().status, "waiting");
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let (rect, _) = app.regions.buttons.iter().find(|(_, action)| *action == UiAction::RetryOrStart).unwrap();
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y));
+        // The selected action reached the queue's model check.
+        assert!(app.toast.as_ref().is_some_and(|(msg, error, _)| *error && msg.contains("Whisper")));
         Ok(())
     }
 

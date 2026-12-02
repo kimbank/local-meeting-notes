@@ -219,6 +219,7 @@ pub struct TitleEdit {
 #[derive(Clone, Debug)]
 pub struct Models {
     pub whisper: PathBuf,
+    pub glossary_prompt: Option<String>,
 }
 
 pub struct Store {
@@ -514,12 +515,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn finish_recording(&self, id: &str, duration: f64, status: &str) -> Result<Meeting> {
+    pub fn finish_recording(&self, id: &str, duration: f64) -> Result<Meeting> {
         let mut db = self.connect()?;
         let tx = db.transaction()?;
         let updated = tx.execute(
-            "UPDATE meetings SET duration=?2,status=?3 WHERE id=?1 AND status='recording'",
-            params![id, duration, status],
+            "UPDATE meetings SET duration=?2,status='waiting' WHERE id=?1 AND status='recording'",
+            params![id, duration],
         )?;
         if updated == 0 {
             return Err("저장할 녹음 항목을 찾을 수 없습니다.".into());

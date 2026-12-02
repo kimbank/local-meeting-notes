@@ -103,20 +103,7 @@ impl PreviewBuffer {
     }
 }
 
-pub struct PreviewPart {
-    pub start: f64,
-    pub end: f64,
-    pub segments: Vec<Segment>,
-}
-
-#[derive(Default)]
-pub struct PreviewTranscript {
-    pub model: Option<PathBuf>,
-    pub language: Option<String>,
-    pub parts: Vec<PreviewPart>,
-}
-
-pub type Preview = Arc<Mutex<PreviewTranscript>>;
+pub type Preview = Arc<Mutex<Vec<Segment>>>;
 
 enum State {
     Capturing {
@@ -130,7 +117,6 @@ enum State {
     Saved {
         id: String,
         duration: f64,
-        preview: Preview,
     },
 }
 
@@ -161,9 +147,7 @@ impl Recorder {
                 .lock()
                 .map(|preview| {
                     preview
-                        .parts
                         .iter()
-                        .flat_map(|part| &part.segments)
                         .cloned()
                         .enumerate()
                         .map(|(index, mut segment)| {
@@ -234,39 +218,33 @@ impl Recorder {
         }
     }
 
-    pub fn finish<T>(&mut self, save: impl FnOnce(&str, f64) -> Result<T>) -> Result<(T, Preview)> {
-        let (id, duration, preview) = match self.state.take() {
+    pub fn finish<T>(&mut self, save: impl FnOnce(&str, f64) -> Result<T>) -> Result<T> {
+        let (id, duration) = match self.state.take() {
             Some(State::Capturing {
                 id,
                 stop,
                 worker,
-                preview,
                 preview_worker,
                 ..
             }) => {
                 stop.store(true, Ordering::Release);
+                if let Some((cancelled, _)) = &preview_worker {
+                    cancelled.store(true, Ordering::Release);
+                }
                 let captured = worker.join();
                 if let Some((_, worker)) = preview_worker {
                     let _ = worker.join();
                 }
                 let duration = captured.map_err(|_| "녹음 작업이 중단되었습니다.")??;
-                (id, duration, preview)
+                (id, duration)
             }
-            Some(State::Saved {
-                id,
-                duration,
-                preview,
-            }) => (id, duration, preview),
+            Some(State::Saved { id, duration }) => (id, duration),
             None => return Err("진행 중인 녹음이 없습니다.".into()),
         };
         match save(&id, duration) {
-            Ok(result) => Ok((result, preview)),
+            Ok(result) => Ok(result),
             Err(error) => {
-                self.state = Some(State::Saved {
-                    id,
-                    duration,
-                    preview,
-                });
+                self.state = Some(State::Saved { id, duration });
                 Err(error)
             }
         }
@@ -501,8 +479,11 @@ mod tests {
             .finish::<()>(|_, _| Err("temporary storage failure".into()))
             .is_err());
         assert_eq!(recorder.status().0, "saved");
-        let (meeting, _) =
-            recorder.finish(|id, duration| store.finish_recording(id, duration, "queued"))?;
+        let meeting = recorder.finish(|id, duration| store.finish_recording(id, duration))?;
+        assert_eq!(meeting.status, "waiting");
+        assert!(!store.begin_transcription(&id)?);
+        assert!(store.queue(&id)?.is_some());
+        assert!(store.begin_transcription(&id)?);
         assert_eq!(meeting.id, id);
         assert_eq!(store.list()?.len(), 1);
         assert_eq!(recorder.status().0, "idle");

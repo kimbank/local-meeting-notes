@@ -49,6 +49,7 @@ pub enum Focus {
 pub enum SettingsSection {
     Accent,
     Language,
+    Glossary,
     Prompt,
     Models,
 }
@@ -205,6 +206,7 @@ pub struct SettingsState {
     pub accent_idx: usize,
     pub language_idx: usize,
     pub prompt_editor: MultilineEditor,
+    pub glossary_editor: MultilineEditor,
     pub doctor: Option<DoctorReport>,
     pub feedback: Option<String>,
     pub error: Option<String>,
@@ -233,6 +235,7 @@ pub enum Modal {
         error: Option<String>,
     },
     ConfirmQuitRecording,
+    TranscribeRecording { meeting_id: String },
     MeetingNote(NoteModalState),
     EditTitle {
         meeting_id: String,
@@ -282,6 +285,7 @@ pub enum ModalClick {
     SettingsLanguage(usize),
     SettingsSection(SettingsSection),
     SettingsSavePrompt,
+    SettingsSaveGlossary,
     SettingsResetPrompt,
     SettingsPickModel(ModelSlot),
     SettingsRunSetup,
@@ -629,6 +633,9 @@ impl AppState {
                         spk.add_input.insert_str(text);
                     }
                 }
+                Modal::Settings(settings) if settings.section == SettingsSection::Glossary => {
+                    settings.glossary_editor.insert_str(text);
+                }
                 Modal::Settings(settings) if settings.section == SettingsSection::Prompt => {
                     settings.prompt_editor.insert_str(text);
                 }
@@ -855,7 +862,7 @@ impl AppState {
         let mut items = Vec::new();
         if meeting.status == "recording" {
             items.push(ContextMenuItem {
-                label: "녹음 종료 및 전사",
+                label: "녹음 종료 및 저장",
                 shortcut: Some("r"),
                 action: UiAction::ToggleRecording,
                 destructive: false,
@@ -917,8 +924,8 @@ impl AppState {
             }
             if matches!(meeting.status.as_str(), "waiting" | "failed") {
                 items.push(ContextMenuItem {
-                    label: "전사 시작 / 재시도",
-                    shortcut: Some("R"),
+                    label: "전체 원본 전사",
+                    shortcut: Some(if meeting.status == "waiting" { "P" } else { "R" }),
                     action: UiAction::RetryOrStart,
                     destructive: false,
                     separator_before: false,
@@ -1696,6 +1703,20 @@ impl AppState {
         }
     }
 
+    fn save_settings_glossary(&mut self, settings: &mut SettingsState) {
+        let terms = settings.glossary_editor.text().lines().map(str::to_owned).collect();
+        match self.workspace.set_glossary(terms) {
+            Ok(outcome) => {
+                settings.feedback = Some(format_save_feedback("전사 용어 사전을 저장했습니다.", outcome));
+                settings.error = None;
+            }
+            Err(err) => {
+                settings.feedback = None;
+                settings.error = Some(err.to_string());
+            }
+        }
+    }
+
     fn save_settings_prompt(&mut self, settings: &mut SettingsState) {
         let text = settings.prompt_editor.text();
         match self.workspace.set_summary_prompt(&text) {
@@ -1875,6 +1896,10 @@ impl AppState {
                     (Modal::ConfirmDelete { id, error, .. }, ModalClick::ConfirmDeleteYes) => {
                         keep = self.submit_confirm_delete(id, error);
                     }
+                    (Modal::TranscribeRecording { meeting_id }, ModalClick::ConfirmPrimary) => {
+                        self.enqueue_transcription(meeting_id);
+                        keep = false;
+                    }
                     (Modal::ConfirmQuitRecording, ModalClick::ConfirmQuitSave) => {
                         match self.workspace.stop_recording() {
                             Ok(_) => {
@@ -1960,6 +1985,10 @@ impl AppState {
                     (Modal::Settings(settings), ModalClick::SettingsSection(section)) => {
                         settings.section = section;
                     }
+                    (Modal::Settings(settings), ModalClick::SettingsSaveGlossary) => {
+                        settings.section = SettingsSection::Glossary;
+                        self.save_settings_glossary(settings);
+                    }
                     (Modal::Settings(settings), ModalClick::SettingsSavePrompt) => {
                         settings.section = SettingsSection::Prompt;
                         self.save_settings_prompt(settings);
@@ -1996,6 +2025,14 @@ impl AppState {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
                     keep = false;
                 }
+                _ => {}
+            },
+            Modal::TranscribeRecording { meeting_id } => match key.code {
+                KeyCode::Enter | KeyCode::Char('p' | 'P') => {
+                    self.enqueue_transcription(meeting_id);
+                    keep = false;
+                }
+                KeyCode::Esc | KeyCode::Char('n') => keep = false,
                 _ => {}
             },
             Modal::ConfirmQuitRecording => match key.code {
@@ -2227,7 +2264,8 @@ impl AppState {
                     KeyCode::Tab => {
                         settings.section = match settings.section {
                             SettingsSection::Accent => SettingsSection::Language,
-                            SettingsSection::Language => SettingsSection::Prompt,
+                            SettingsSection::Language => SettingsSection::Glossary,
+                            SettingsSection::Glossary => SettingsSection::Prompt,
                             SettingsSection::Prompt => SettingsSection::Models,
                             SettingsSection::Models => SettingsSection::Accent,
                         };
@@ -2236,7 +2274,8 @@ impl AppState {
                         settings.section = match settings.section {
                             SettingsSection::Accent => SettingsSection::Models,
                             SettingsSection::Language => SettingsSection::Accent,
-                            SettingsSection::Prompt => SettingsSection::Language,
+                            SettingsSection::Prompt => SettingsSection::Glossary,
+                            SettingsSection::Glossary => SettingsSection::Language,
                             SettingsSection::Models => SettingsSection::Prompt,
                         };
                     }
@@ -2273,9 +2312,17 @@ impl AppState {
                                 settings.section = SettingsSection::Accent;
                             }
                             KeyCode::Char('j') | KeyCode::Down => {
-                                settings.section = SettingsSection::Prompt;
+                                settings.section = SettingsSection::Glossary;
                             }
                             _ => {}
+                        },
+                        SettingsSection::Glossary => match key.code {
+                            KeyCode::Char('s') if ctrl => self.save_settings_glossary(settings),
+                            _ => {
+                                settings.error = None;
+                                settings.feedback = None;
+                                settings.glossary_editor.handle_key(key);
+                            }
                         },
                         SettingsSection::Prompt => match key.code {
                             KeyCode::Char('s') if ctrl => self.save_settings_prompt(settings),
@@ -2389,7 +2436,7 @@ impl AppState {
                     self.selected_turn_idx = 0;
                     self.detail_scroll = 0;
                     self.refresh_overview();
-                    self.show_toast("녹음을 저장하고 전사를 시작합니다.", false);
+                    self.modal = Some(Modal::TranscribeRecording { meeting_id: meeting.id });
                 }
                 Err(err) => {
                     self.refresh_overview();
@@ -2635,15 +2682,19 @@ impl AppState {
             return;
         };
         if matches!(meeting.status.as_str(), "waiting" | "failed") {
-            match self.workspace.start_processing(&meeting.id) {
-                Ok(()) => {
-                    self.refresh_overview();
-                    self.show_toast("전사를 대기열에 추가했습니다.", false);
-                }
-                Err(err) => self.show_toast(err.to_string(), true),
-            }
+            self.enqueue_transcription(&meeting.id);
         } else if meeting.diarization.status.as_deref() == Some("failed") {
             self.retry_speakers();
+        }
+    }
+
+    fn enqueue_transcription(&mut self, meeting_id: &str) {
+        match self.workspace.start_processing(meeting_id) {
+            Ok(()) => {
+                self.refresh_overview();
+                self.show_toast("전체 원본 전사를 대기열에 추가했습니다.", false);
+            }
+            Err(err) => self.show_toast(err.to_string(), true),
         }
     }
 
@@ -2675,6 +2726,7 @@ impl AppState {
             accent_idx,
             language_idx,
             prompt_editor,
+            glossary_editor: MultilineEditor::new(&self.workspace.config_snapshot().file_config.glossary.join("\n")),
             doctor,
             feedback: None,
             error: None,

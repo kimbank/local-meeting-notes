@@ -62,6 +62,8 @@ pub struct Config {
     pub data_dir: Option<String>,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glossary: Vec<String>,
     #[serde(default)]
     pub accent: AccentColor,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,11 +79,41 @@ impl Default for Config {
         Self {
             data_dir: None,
             language: default_language(),
+            glossary: Vec::new(),
             accent: AccentColor::default(),
             summary_prompt: None,
             engines: EnginesConfig::default(),
             models: ModelsConfig::default(),
         }
+    }
+}
+
+impl Config {
+    pub fn set_glossary(&mut self, terms: Vec<String>) -> Result<()> {
+        // Whisper has 224 prompt-context tokens, one reserved for the history marker.
+        // UTF-8 byte length is a conservative upper bound for byte-pair tokenization.
+        const MAX_PROMPT_BYTES: usize = 223;
+        let mut normalized = Vec::new();
+        let mut bytes = 0;
+        for term in terms {
+            let term = term.trim();
+            if term.is_empty() || normalized.iter().any(|existing| existing == term) {
+                continue;
+            }
+            if term.chars().any(char::is_control) {
+                return Err("용어에는 줄바꿈이나 제어 문자를 넣을 수 없습니다.".into());
+            }
+            if !normalized.is_empty() {
+                bytes += ", ".len();
+            }
+            bytes += term.len();
+            if bytes > MAX_PROMPT_BYTES {
+                return Err("용어집이 너무 깁니다. 구분자를 포함해 UTF-8 223바이트 이내로 줄여 주세요.".into());
+            }
+            normalized.push(term.to_owned());
+        }
+        self.glossary = normalized;
+        Ok(())
     }
 }
 
@@ -109,7 +141,7 @@ impl RuntimeConfig {
             Some(path) => expand_path_buf(&path),
             None => default_config_path()?,
         };
-        let file_config = if config_path.exists() {
+        let mut file_config = if config_path.exists() {
             let raw = fs::read_to_string(&config_path).map_err(|err| {
                 format!("설정 파일을 읽을 수 없습니다 ({}): {err}", config_path.display())
             })?;
@@ -122,6 +154,10 @@ impl RuntimeConfig {
         } else {
             Config::default()
         };
+
+        let terms = std::mem::take(&mut file_config.glossary);
+        file_config.set_glossary(terms)
+            .map_err(|err| format!("용어집 설정 오류 ({}): {err}", config_path.display()))?;
 
         Ok(Self {
             config_path,
@@ -234,7 +270,7 @@ impl RuntimeConfig {
     }
 
     pub fn whisper_model(&self) -> Option<Models> {
-        if let Some(raw) = self
+        let path = if let Some(raw) = self
             .file_config
             .models
             .whisper
@@ -243,17 +279,18 @@ impl RuntimeConfig {
             .filter(|s| !s.is_empty())
         {
             let expanded = expand_path(raw);
-            let candidate = if expanded.is_dir() {
+            if expanded.is_dir() {
                 expanded.join(WHISPER)
             } else {
                 expanded
-            };
-            return is_non_empty_file(&candidate).then_some(Models { whisper: candidate });
-        }
-
-        let default_path = self.models_dir().ok()?.join(WHISPER);
-        is_non_empty_file(&default_path).then_some(Models {
-            whisper: default_path,
+            }
+        } else {
+            self.models_dir().ok()?.join(WHISPER)
+        };
+        is_non_empty_file(&path).then(|| Models {
+            whisper: path,
+            glossary_prompt: (!self.file_config.glossary.is_empty())
+                .then(|| self.file_config.glossary.join(", ")),
         })
     }
 
@@ -317,6 +354,9 @@ impl RuntimeConfig {
 
 # 전사 언어 ("ko", "en", "ja", "zh", "auto" 등 whisper-cli -l 값)
 language = "ko"
+
+# 전사 용어집: 회의에서 자주 쓰는 이름·약어의 표기 (구분자 포함 UTF-8 223바이트 이내)
+# glossary = ["누리팀", "API", "릴리스"]
 
 # 테마 색상 (red, orange, yellow, green, teal, blue, indigo, purple, pink)
 accent = "red"
@@ -478,6 +518,7 @@ mod tests {
                 r#"
 language = "en"
 accent = "blue"
+glossary = [" API ", "누리팀", "API"]
 
 [models]
 whisper = "{}"
@@ -493,11 +534,24 @@ embedding = "{}"
         let cfg = RuntimeConfig::load(Some(config_path), Some(temp.path().join("data")), None)?;
         assert_eq!(cfg.language(), "en");
         assert_eq!(cfg.accent(), AccentColor::Blue);
-        assert_eq!(cfg.whisper_model().unwrap().whisper, custom_whisper);
+        let model = cfg.whisper_model().unwrap();
+        assert_eq!(model.whisper, custom_whisper);
+        assert_eq!(model.glossary_prompt.as_deref(), Some("API, 누리팀"));
         let spk = cfg.speaker_models().unwrap();
         assert_eq!(spk.segmentation, seg);
         assert_eq!(spk.embedding, emb);
         assert!(!temp.path().join("data").join("models").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn glossary_normalizes_terms_and_rejects_an_oversized_edit_without_losing_previous_terms() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.set_glossary(vec![" API".into(), "누리 앱".into(), "API ".into(), "".into()])?;
+        assert_eq!(cfg.glossary, ["API", "누리 앱"]);
+        assert!(cfg.set_glossary(vec!["한".repeat(75)]).is_err());
+        assert!(cfg.set_glossary(vec!["a\0b".into()]).is_err());
+        assert_eq!(cfg.glossary, ["API", "누리 앱"]);
         Ok(())
     }
 

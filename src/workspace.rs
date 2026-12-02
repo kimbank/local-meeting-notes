@@ -86,7 +86,7 @@ impl Processing {
 }
 
 enum ProcessingJob {
-    Transcript(Meeting, Models, String, recording::Preview),
+    Transcript(Meeting, Models, String),
     Speakers(Meeting, SpeakerModels),
 }
 
@@ -230,6 +230,16 @@ impl Workspace {
         Ok(outcome)
     }
 
+    pub fn set_glossary(&self, terms: Vec<String>) -> Result<SaveOutcome> {
+        let mut cfg = self.config.lock().map_err(|_| INTERRUPTED)?;
+        let mut next = cfg.clone();
+        next.file_config.set_glossary(terms)?;
+        let outcome = next.save()?;
+        *cfg = next;
+        self.bump_revision();
+        Ok(outcome)
+    }
+
     pub fn set_summary_prompt(&self, prompt: &str) -> Result<SaveOutcome> {
         let trimmed = prompt.trim();
         let outcome = {
@@ -285,7 +295,6 @@ impl Workspace {
                 meeting.clone(),
                 models,
                 language,
-                Default::default(),
             ));
         }
         self.bump_revision();
@@ -389,9 +398,7 @@ impl Workspace {
                     ) {
                         Ok(part) => {
                             if let Ok(mut transcript) = preview.lock() {
-                                transcript.model = Some(models.whisper.clone());
-                                transcript.language = Some(language.clone());
-                                transcript.parts.push(part);
+                                transcript.extend(part);
                             }
                             workspace.bump_revision();
                         }
@@ -409,23 +416,12 @@ impl Workspace {
     }
 
     pub fn stop_recording(self: &Arc<Self>) -> Result<Meeting> {
-        let cfg = self.config_snapshot();
-        let models = cfg
-            .whisper_model()
-            .filter(|_| cfg.missing_engines().is_empty());
-        let language = cfg.language().to_owned();
-        let status = if models.is_some() {
-            "queued"
-        } else {
-            "waiting"
-        };
         let mut recorder = self.recorder.lock().map_err(|_| INTERRUPTED)?;
         let id = recorder
             .active_id()
             .ok_or("진행 중인 녹음이 없습니다.")?
             .to_owned();
-        let result =
-            recorder.finish(|id, duration| self.store.finish_recording(id, duration, status));
+        let result = recorder.finish(|id, duration| self.store.finish_recording(id, duration));
         if let Err(error) = &result {
             if recorder.active_id().is_none() {
                 if let Err(write_error) = self.store.fail(&id, &error.to_string()) {
@@ -433,20 +429,10 @@ impl Workspace {
                 }
             }
         }
-        if let Ok((meeting, preview)) = &result {
-            if let Some(models) = models {
-                self.enqueue_job(ProcessingJob::Transcript(
-                    meeting.clone(),
-                    models,
-                    language,
-                    preview.clone(),
-                ));
-            }
-        }
         self.set_recording_priority(false);
         drop(recorder);
         self.bump_revision();
-        result.map(|(meeting, _)| meeting)
+        result
     }
 
     pub fn cancel_active_recording(self: &Arc<Self>) -> Result<()> {
@@ -476,7 +462,6 @@ impl Workspace {
                 meeting,
                 models,
                 language,
-                Default::default(),
             ));
         }
         self.bump_revision();
@@ -624,8 +609,8 @@ impl Workspace {
                     progress: Some(&report),
                 };
                 match job {
-                    ProcessingJob::Transcript(meeting, models, language, preview) => {
-                        workspace.run_transcript_job(meeting, models, &language, preview, control);
+                    ProcessingJob::Transcript(meeting, models, language) => {
+                        workspace.run_transcript_job(meeting, models, &language, control);
                     }
                     ProcessingJob::Speakers(meeting, models) => {
                         let cfg = workspace.config_snapshot();
@@ -655,7 +640,6 @@ impl Workspace {
         meeting: Meeting,
         models: Models,
         language: &str,
-        preview: recording::Preview,
         control: JobControl<'_>,
     ) {
         let cfg = self.config_snapshot();
@@ -672,10 +656,6 @@ impl Workspace {
                 &models,
                 language,
                 speaker_models.is_some(),
-                preview
-                    .lock()
-                    .map(|mut transcript| std::mem::take(&mut *transcript))
-                    .unwrap_or_default(),
                 control,
             ),
             Err(_) => Err(INTERRUPTED.into()),
@@ -716,18 +696,17 @@ mod tests {
         ];
         let models = || Models {
             whisper: PathBuf::new(),
+            glossary_prompt: None,
         };
         processing.queues[0].enqueue(ProcessingJob::Transcript(
             target.clone(),
             models(),
             "ko".into(),
-            Default::default(),
         ));
         processing.queues[0].enqueue(ProcessingJob::Transcript(
             other.clone(),
             models(),
             "ko".into(),
-            Default::default(),
         ));
         assert!(store.begin_transcription(&target.id)?);
         processing.begin_deletion(&target.id)?;

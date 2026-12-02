@@ -107,6 +107,7 @@ fn run_config_cli(cfg: &RuntimeConfig, path_only: bool, init: bool) -> Result<()
     let effective = Config {
         data_dir: Some(cfg.data_dir()?.to_string_lossy().into_owned()),
         language: cfg.language().to_owned(),
+        glossary: cfg.file_config.glossary.clone(),
         accent: cfg.accent(),
         summary_prompt: cfg.file_config.summary_prompt.clone(),
         engines: cfg.file_config.engines.clone(),
