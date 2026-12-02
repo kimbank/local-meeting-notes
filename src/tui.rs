@@ -1682,6 +1682,9 @@ fn draw_setup_progress_modal(
         .iter()
         .map(|l| Line::from(l.clone()))
         .collect();
+    if let Some(transfer) = &progress.transfer {
+        lines.push(Line::from(transfer.clone()));
+    }
     if let Some(err) = &progress.error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(

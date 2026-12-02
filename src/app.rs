@@ -212,6 +212,7 @@ pub struct SettingsState {
 
 #[derive(Clone, Debug)]
 pub struct SetupProgressState {
+    pub transfer: Option<String>,
     pub logs: Vec<String>,
     pub running: bool,
     pub error: Option<String>,
@@ -254,7 +255,7 @@ pub struct LayoutRegions {
 }
 
 pub enum SetupEvent {
-    Progress(String),
+    Progress(setup::SetupUpdate),
     Done(std::result::Result<Vec<String>, String>),
 }
 
@@ -383,7 +384,13 @@ impl AppState {
                 match ev {
                     SetupEvent::Progress(line) => {
                         if let Some(Modal::SetupProgress(state)) = &mut self.modal {
-                            state.logs.push(line);
+                            match line {
+                                setup::SetupUpdate::Stage(message) => {
+                                    state.transfer = None;
+                                    state.logs.push(message);
+                                }
+                                setup::SetupUpdate::Transfer(message) => state.transfer = Some(message),
+                            }
                         }
                     }
                     SetupEvent::Done(res) => {
@@ -1617,6 +1624,7 @@ impl AppState {
         let (tx, rx) = mpsc::channel();
         self.setup_rx = Some(rx);
         self.modal = Some(Modal::SetupProgress(SetupProgressState {
+            transfer: None,
             logs: vec!["자동 설치를 준비하는 중...".into()],
             running: true,
             error: None,
@@ -1624,7 +1632,7 @@ impl AppState {
         let workspace = Arc::clone(&self.workspace);
         thread::spawn(move || {
             let result = setup::run_setup(&workspace, options, |msg| {
-                let _ = tx.send(SetupEvent::Progress(msg.to_owned()));
+                let _ = tx.send(SetupEvent::Progress(msg));
             });
             let mapped = match result {
                 Ok(summary) => Ok(summary.messages),

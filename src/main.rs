@@ -19,6 +19,7 @@ use crate::{
     workspace::Workspace,
 };
 use clap::{Parser, Subcommand};
+use std::io::{self, IsTerminal, Write};
 use std::{fs, path::PathBuf, process, thread, time::Duration};
 
 pub const INTERRUPTED: &str = "앱이 종료되어 처리가 중단되었습니다. 다시 시도할 수 있습니다.";
@@ -233,9 +234,28 @@ fn run() -> Result<()> {
                 models,
                 speakers,
             };
-            let summary = setup::run_setup(&workspace, opts, |msg| {
-                println!("-> {msg}");
-            })?;
+            let interactive = io::stdout().is_terminal();
+            let mut updating = false;
+            let result = setup::run_setup(&workspace, opts, |msg| {
+                if updating {
+                    print!("\r\x1b[2K");
+                }
+                match msg {
+                    setup::SetupUpdate::Transfer(line) if interactive => {
+                        print!("{line}");
+                        let _ = io::stdout().flush();
+                        updating = true;
+                    }
+                    setup::SetupUpdate::Stage(line) | setup::SetupUpdate::Transfer(line) => {
+                        println!("-> {line}");
+                        updating = false;
+                    }
+                }
+            });
+            if updating {
+                println!();
+            }
+            let summary = result?;
             println!("\n설치 결과:");
             for msg in summary.messages {
                 println!("  • {msg}");

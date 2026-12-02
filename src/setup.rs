@@ -6,8 +6,10 @@ use crate::{
 };
 use std::{
     env, fs,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 const SHERPA_RELEASE_ARM64_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-osx-arm64-static-no-tts.tar.bz2";
@@ -15,6 +17,11 @@ const WHISPER_MODEL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
 const SHERPA_SEGMENTATION_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
 const SHERPA_EMBEDDING_URL: &str = "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx";
+
+pub enum SetupUpdate {
+    Stage(String),
+    Transfer(String),
+}
 
 #[derive(Clone, Debug)]
 pub struct EngineCheck {
@@ -67,9 +74,7 @@ pub fn collect_doctor_report(workspace: &Workspace) -> Result<DoctorReport> {
     let data_dir = cfg.data_dir()?;
     let meetings = workspace.store.list()?;
     let whisper_model = cfg.whisper_model().map(|m| m.whisper);
-    let speaker_models = cfg
-        .speaker_models()
-        .map(|s| (s.segmentation, s.embedding));
+    let speaker_models = cfg.speaker_models().map(|s| (s.segmentation, s.embedding));
     let engines = vec![
         EngineCheck {
             name: "ffmpeg",
@@ -162,7 +167,7 @@ pub fn print_doctor_report(workspace: &Workspace) -> Result<()> {
 pub fn run_setup(
     workspace: &Workspace,
     options: SetupOptions,
-    mut on_progress: impl FnMut(&str),
+    mut on_progress: impl FnMut(SetupUpdate),
 ) -> Result<SetupSummary> {
     let opts = options.normalized();
     let mut summary = SetupSummary::default();
@@ -182,14 +187,14 @@ pub fn run_setup(
 
 fn setup_engines(
     workspace: &Workspace,
-    on_progress: &mut impl FnMut(&str),
+    on_progress: &mut impl FnMut(SetupUpdate),
     summary: &mut SetupSummary,
 ) -> Result<()> {
     let cfg = workspace.config_snapshot();
     if cfg.engine("ffmpeg").is_some() {
         summary.messages.push("ffmpeg: 이미 준비됨".into());
     } else {
-        on_progress("ffmpeg 설치 중 (Homebrew)...");
+        on_progress(SetupUpdate::Stage("ffmpeg 설치 중 (Homebrew)...".into()));
         install_via_homebrew("ffmpeg")?;
         if cfg.engine("ffmpeg").is_none() {
             return Err("ffmpeg 설치 후에도 실행 파일을 찾을 수 없습니다.".into());
@@ -200,7 +205,9 @@ fn setup_engines(
     if cfg.engine("whisper-cli").is_some() {
         summary.messages.push("whisper-cli: 이미 준비됨".into());
     } else {
-        on_progress("whisper-cpp 설치 중 (Homebrew)...");
+        on_progress(SetupUpdate::Stage(
+            "whisper-cpp 설치 중 (Homebrew)...".into(),
+        ));
         install_via_homebrew("whisper-cpp")?;
         if cfg.engine("whisper-cli").is_none() {
             return Err("whisper-cpp 설치 후에도 whisper-cli 실행 파일을 찾을 수 없습니다.".into());
@@ -237,7 +244,11 @@ fn install_via_homebrew(formula: &str) -> Result<()> {
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().rev().map(str::trim).find(|line| !line.is_empty());
+        let detail = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
         let mut message = format!("brew install {formula} 실패 ({})", output.status);
         if let Some(detail) = detail {
             message.push_str(" — ");
@@ -264,7 +275,7 @@ fn find_brew() -> Option<PathBuf> {
 
 fn install_sherpa_engine(
     cfg: &crate::config::RuntimeConfig,
-    on_progress: &mut impl FnMut(&str),
+    on_progress: &mut impl FnMut(SetupUpdate),
 ) -> Result<()> {
     if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
         return Err(format!(
@@ -273,12 +284,19 @@ fn install_sherpa_engine(
         )
         .into());
     }
-    on_progress("sherpa-onnx 실행 엔진 다운로드 중...");
+    on_progress(SetupUpdate::Stage(
+        "sherpa-onnx 실행 엔진 다운로드 중...".into(),
+    ));
     let work = tempfile::tempdir()?;
     let archive = work.path().join("sherpa-onnx.tar.bz2");
-    download_file(SHERPA_RELEASE_ARM64_URL, &archive)?;
+    download_file(
+        SHERPA_RELEASE_ARM64_URL,
+        &archive,
+        "sherpa-onnx",
+        on_progress,
+    )?;
 
-    on_progress("sherpa-onnx 압축 해제 중...");
+    on_progress(SetupUpdate::Stage("sherpa-onnx 압축 해제 중...".into()));
     let extract_dir = work.path().join("extracted");
     fs::create_dir_all(&extract_dir)?;
     extract_tar_bz2(&archive, &extract_dir)?;
@@ -306,14 +324,15 @@ fn install_sherpa_engine(
 
 fn setup_whisper_model(
     workspace: &Workspace,
-    on_progress: &mut impl FnMut(&str),
+    on_progress: &mut impl FnMut(SetupUpdate),
     summary: &mut SetupSummary,
 ) -> Result<()> {
     let cfg = workspace.config_snapshot();
     if let Some(existing) = cfg.whisper_model() {
-        summary
-            .messages
-            .push(format!("{WHISPER}: 이미 준비됨 ({})", existing.whisper.display()));
+        summary.messages.push(format!(
+            "{WHISPER}: 이미 준비됨 ({})",
+            existing.whisper.display()
+        ));
         return Ok(());
     }
     let models_dir = cfg.models_dir()?;
@@ -321,8 +340,10 @@ fn setup_whisper_model(
     let dest = models_dir.join(WHISPER);
     let tmp = models_dir.join(format!("{WHISPER}.tmp"));
 
-    on_progress("Whisper Large V3 Turbo 모델 다운로드 중 (~574MB)...");
-    download_file(WHISPER_MODEL_URL, &tmp)?;
+    on_progress(SetupUpdate::Stage(
+        "Whisper Large V3 Turbo 모델 다운로드 중...".into(),
+    ));
+    download_file(WHISPER_MODEL_URL, &tmp, WHISPER, on_progress)?;
     fs::rename(&tmp, &dest)?;
     summary
         .messages
@@ -332,7 +353,7 @@ fn setup_whisper_model(
 
 fn setup_speaker_models(
     workspace: &Workspace,
-    on_progress: &mut impl FnMut(&str),
+    on_progress: &mut impl FnMut(SetupUpdate),
     summary: &mut SetupSummary,
 ) -> Result<()> {
     let cfg = workspace.config_snapshot();
@@ -348,9 +369,17 @@ fn setup_speaker_models(
     let extract = work.path().join("seg-extract");
     fs::create_dir_all(&extract)?;
 
-    on_progress("화자 분할 모델(segmentation.onnx) 다운로드 중...");
+    on_progress(SetupUpdate::Stage(
+        "화자 분할 모델(segmentation.onnx) 다운로드 중...".into(),
+    ));
     let seg_archive = work.path().join("segmentation.tar.bz2");
-    download_file(SHERPA_SEGMENTATION_URL, &seg_archive)?;
+    download_file(
+        SHERPA_SEGMENTATION_URL,
+        &seg_archive,
+        SEGMENTATION,
+        on_progress,
+    )?;
+    on_progress(SetupUpdate::Stage("화자 분할 모델 압축 해제 중...".into()));
     extract_tar_bz2(&seg_archive, &extract)?;
     let model_onnx = find_named_file(&extract, "model.onnx")
         .ok_or("segmentation 아카이브에서 model.onnx를 찾을 수 없습니다.")?;
@@ -358,9 +387,11 @@ fn setup_speaker_models(
     fs::copy(model_onnx, &seg_tmp)?;
     fs::rename(&seg_tmp, models_dir.join(SEGMENTATION))?;
 
-    on_progress("화자 임베딩 모델(embedding.onnx) 다운로드 중...");
+    on_progress(SetupUpdate::Stage(
+        "화자 임베딩 모델(embedding.onnx) 다운로드 중...".into(),
+    ));
     let emb_tmp = models_dir.join(format!("{EMBEDDING}.tmp"));
-    download_file(SHERPA_EMBEDDING_URL, &emb_tmp)?;
+    download_file(SHERPA_EMBEDDING_URL, &emb_tmp, EMBEDDING, on_progress)?;
     fs::rename(&emb_tmp, models_dir.join(EMBEDDING))?;
 
     summary.messages.push(format!(
@@ -370,23 +401,80 @@ fn setup_speaker_models(
     Ok(())
 }
 
-fn download_file(url: &str, dest: &Path) -> Result<()> {
+// Redirect and proxy responses may have their own Content-Length.
+fn response_length(headers: &str) -> Option<u64> {
+    let mut length = None;
+    let mut ok = false;
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            ok = line.split_whitespace().nth(1) == Some("200");
+            length = None;
+        } else if let Some((name, value)) = line.split_once(':') {
+            if ok && name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok();
+            }
+        }
+    }
+    length.filter(|&n| n > 0)
+}
+
+fn download_file(
+    url: &str,
+    dest: &Path,
+    label: &str,
+    progress: &mut impl FnMut(SetupUpdate),
+) -> Result<()> {
     let curl = if Path::new("/usr/bin/curl").is_file() {
         "/usr/bin/curl"
     } else {
         "curl"
     };
-    let output = Command::new(curl)
-        .args(["-fsSL", "--retry", "2", "-o"])
+    let headers = tempfile::NamedTempFile::new()?;
+    let mut errors = tempfile::tempfile()?;
+    let mut child = Command::new(curl)
+        .args(["-fsSL", "--retry", "2", "--dump-header"])
+        .arg(headers.path())
+        .arg("-o")
         .arg(dest)
         .arg(url)
         .stdin(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("다운로드 실패 ({url}): {}", stderr.trim()).into());
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let mut previous = String::new();
+    loop {
+        let status = child.try_wait()?;
+        if let Some(status) = status {
+            if !status.success() {
+                errors.rewind()?;
+                let mut message = String::new();
+                errors.read_to_string(&mut message)?;
+                return Err(format!("{label} 다운로드 실패 ({status}): {}", message.trim()).into());
+            }
+        }
+        let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let mib = bytes as f64 / 1_048_576.0;
+        let raw = fs::read(headers.path()).unwrap_or_default();
+        let detail = match response_length(&String::from_utf8_lossy(&raw)) {
+            Some(total) => format!(
+                "{mib:.1} / {:.1} MiB ({:.0}%)",
+                total as f64 / 1_048_576.0,
+                100.0 * bytes as f64 / total as f64
+            ),
+            None => format!("{mib:.1} MiB 수신"),
+        };
+        if status.is_some() {
+            progress(SetupUpdate::Stage(format!(
+                "{label} 다운로드 완료 · {detail}"
+            )));
+            return Ok(());
+        }
+        if previous != detail {
+            progress(SetupUpdate::Transfer(format!("{label} · {detail}")));
+            previous = detail;
+        }
+        std::thread::sleep(Duration::from_millis(750));
     }
-    Ok(())
 }
 
 fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<()> {
@@ -438,5 +526,47 @@ fn strip_quarantine(path: &Path) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn reports_received_bytes_and_completion_for_a_slow_download() -> Result<()> {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/model", server.local_addr()?);
+        let sender = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut socket, _) = server.accept()?;
+            for line in BufReader::new(&socket).lines() {
+                if line?.is_empty() {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n")?;
+            let chunk = vec![0; 1_048_576];
+            socket.write_all(&chunk)?;
+            std::thread::sleep(Duration::from_secs(2));
+            socket.write_all(&chunk)
+        });
+        let dir = tempfile::tempdir()?;
+        let mut events = Vec::new();
+        download_file(&url, &dir.path().join("model"), "model", &mut |e| {
+            events.push(e)
+        })?;
+        sender.join().unwrap()?;
+        assert!(events.iter().any(
+            |e| matches!(e, SetupUpdate::Transfer(line) if line.contains("1.0 / 2.0 MiB (50%)"))
+        ));
+        assert!(matches!(events.last(), Some(SetupUpdate::Stage(line)) if line.contains("100%")));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_size_after_redirect_has_no_percentage() {
+        assert_eq!(response_length("HTTP/2 302\r\nContent-Length: 100\r\n\r\nHTTP/2 200\r\nTransfer-Encoding: chunked\r\n"), None);
     }
 }
