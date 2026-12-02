@@ -39,12 +39,12 @@ with pkgs; [
    ```sh
    sotes setup --models --speakers
    ```
-   기본 데이터 폴더(`~/.local/share/sotes/models/`)에 다음 파일을 바로 내려받습니다.
+   기본 데이터 폴더(`~/.sotes/models/`)에 다음 파일을 바로 내려받습니다. (기존 XDG 데이터 경로가 이미 있으면 그 경로를 유지합니다.)
    - `ggml-large-v3-turbo-q5_0.bin`
    - `segmentation.onnx`
    - `embedding.onnx`
 
-2. **원하는 경로의 모델 직접 지정 (`~/.config/sotes/config.toml`)**:
+2. **원하는 경로의 모델 직접 지정 (`~/.sotes/config.toml`)**:
    이미 다른 곳에 받아둔 모델(또는 다른 양자화/크기의 Whisper `.bin` 모델)이 있다면 파일 복사 없이 경로만 지정합니다. TUI 실행 중 `[m]` 또는 `[S]` 설정 화면에서도 바로 선택할 수 있습니다.
    ```toml
    language = "ko" # "auto", "en", "ja" 등 변경 가능
@@ -55,10 +55,10 @@ with pkgs; [
    embedding = "~/Models/embedding.onnx"
    ```
 
-Home Manager(`xdg.configFile."sotes/config.toml"`)처럼 설정 파일이 읽기 전용 심볼릭 링크로 관리되는 경우에도 `sotes`는 링크를 덮어쓰지 않고 안전하게 동작합니다.
+Home Manager(`home.file.".sotes/config.toml"`)처럼 설정 파일이 읽기 전용 심볼릭 링크로 관리되는 경우에도 `sotes`는 링크를 덮어쓰지 않고 안전하게 동작합니다.
 
 ## 주요 환경 변수 및 플래그
 
-- `SOTES_CONFIG` / `--config <FILE>`: 설정 파일 경로 재정의 (기본 `~/.config/sotes/config.toml`)
-- `SOTES_DATA_DIR` / `--data-dir <DIR>`: SQLite 및 녹음 저장 폴더 재정의 (기본 `~/.local/share/sotes`)
+- `SOTES_CONFIG` / `--config <FILE>`: 설정 파일 경로 재정의 (기본 `~/.sotes/config.toml`, 기존 XDG 설정 유지)
+- `SOTES_DATA_DIR` / `--data-dir <DIR>`: SQLite 및 녹음 저장 폴더 재정의 (기본 `~/.sotes`, 기존 XDG 데이터 유지)
 - `SOTES_LANGUAGE` / `-l, --language <LANG>`: 전사 언어 재정의 (`ko`, `en`, `ja`, `zh`, `auto` 등)

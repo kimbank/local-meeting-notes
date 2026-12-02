@@ -2,15 +2,22 @@
 
 Sotes는 터미널에서 회의를 녹음하거나 오디오 파일을 가져와 오프라인으로 음성 전사(`whisper.cpp`) 및 화자 분리(`sherpa-onnx`)를 수행하는 Rust TUI 애플리케이션입니다. Tauri 데스크톱 번들(`.app`)이나 macOS 코드 서명 없이 단일 바이너리(`sotes`)로 동작합니다.
 
-## 경로 및 설정 규칙 (XDG)
+## 경로 및 설정 규칙 (`~/.sotes`)
 
-Rust CLI/TUI 생태계 관례에 맞춰 **정적 설정(`config.toml`)** 과 **런타임 데이터(`meetings.sqlite`·녹음본)** 를 분리합니다.
+Sotes는 설정과 녹음·전사 데이터를 모두 `~/.sotes/` 한곳에서 관리합니다.
 
-- **설정 파일**: `$XDG_CONFIG_HOME/sotes/config.toml` (기본값 `~/.config/sotes/config.toml`)
-- **데이터 폴더**: `$XDG_DATA_HOME/sotes` (기본값 `~/.local/share/sotes`)
+```text
+~/.sotes/
+├── config.toml       # 전사 언어, 테마, 엔진·모델 경로 설정
+├── meetings.sqlite   # 회의 목록·전사문·화자 데이터
+├── meetings/         # 회의별 녹음/가져온 오디오
+└── models/           # sotes setup 시 내려받는 기본 모델
+```
+
+- **기존 XDG 경로 호환**: `~/.sotes/`에 설정 또는 데이터가 아직 없고 기존 XDG 경로(`~/.config/sotes/config.toml`·`$XDG_CONFIG_HOME/sotes/config.toml` 또는 `~/.local/share/sotes`·`$XDG_DATA_HOME/sotes`)가 이미 있으면 해당 경로를 계속 사용합니다.
 - **모델 참조**: `config.toml`의 `[models]`에 파일 경로를 지정하면 **복사나 별도 `manifest.json` 포장 없이 해당 경로의 모델 파일을 직접 참조**합니다. 생략하면 `<data_dir>/models/` 아래 기본 파일명을 탐색합니다.
 
-### `~/.config/sotes/config.toml` 예시
+### `~/.sotes/config.toml` 예시
 
 `sotes config --init`으로 기본 템플릿을 생성할 수 있습니다.
 
@@ -21,8 +28,8 @@ language = "ko"
 # 테마 색상 (red, orange, yellow, green, teal, blue, indigo, purple, pink)
 accent = "red"
 
-# 회의 녹음·SQLite 저장 경로 (생략 시 ~/.local/share/sotes)
-# data_dir = "~/.local/share/sotes"
+# 회의 녹음·SQLite 저장 경로 (생략 시 ~/.sotes)
+# data_dir = "~/.sotes"
 
 [engines]
 # 생략 시 PATH 및 Homebrew/Nix 경로에서 자동 탐색
@@ -47,9 +54,9 @@ ln -sf "$PWD/target/release/sotes" ~/.local/bin/sotes
 ```
 
 ```sh
-sotes config --init   # (선택) ~/.config/sotes/config.toml 템플릿 생성
+sotes config --init   # (선택) ~/.sotes/config.toml 템플릿 생성
 sotes doctor          # 설정·엔진·모델 경로 점검
-sotes setup           # (선택) 누락된 기본 모델을 ~/.local/share/sotes/models/ 에 다운로드
+sotes setup           # (선택) 누락된 기본 모델을 ~/.sotes/models/ 에 다운로드
 sotes                 # 대화형 TUI 실행
 ```
 

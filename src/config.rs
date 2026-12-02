@@ -313,7 +313,7 @@ impl RuntimeConfig {
     }
 
     pub fn default_template_toml() -> &'static str {
-        r#"# Sotes TUI 설정 파일 (~/.config/sotes/config.toml)
+        r#"# Sotes TUI 설정 파일 (~/.sotes/config.toml)
 
 # 전사 언어 ("ko", "en", "ja", "zh", "auto" 등 whisper-cli -l 값)
 language = "ko"
@@ -321,8 +321,8 @@ language = "ko"
 # 테마 색상 (red, orange, yellow, green, teal, blue, indigo, purple, pink)
 accent = "red"
 
-# 회의 녹음·SQLite 저장 경로 (생략 시 ~/.local/share/sotes)
-# data_dir = "~/.local/share/sotes"
+# 회의 녹음·SQLite 저장 경로 (생략 시 ~/.sotes)
+# data_dir = "~/.sotes"
 
 # 요약용 복사(y)에 사용할 커스텀 프롬프트 (생략 시 기본 프롬프트 사용)
 # summary_prompt = "..."
@@ -343,22 +343,56 @@ accent = "red"
 }
 
 pub fn default_config_path() -> Result<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("sotes").join("config.toml"));
-    }
     let home = env::var_os("HOME").ok_or("HOME 환경 변수를 확인할 수 없습니다.")?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("sotes")
-        .join("config.toml"))
+    let xdg = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    Ok(resolve_default_config_path(Path::new(&home), xdg.as_deref()))
 }
 
 pub fn default_data_dir() -> Result<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("sotes"));
-    }
     let home = env::var_os("HOME").ok_or("HOME 환경 변수를 확인할 수 없습니다.")?;
-    Ok(PathBuf::from(home).join(".local").join("share").join("sotes"))
+    let xdg = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    Ok(resolve_default_data_dir(Path::new(&home), xdg.as_deref()))
+}
+
+fn resolve_default_config_path(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    let primary = home.join(".sotes").join("config.toml");
+    if fs::symlink_metadata(&primary).is_ok() {
+        return primary;
+    }
+    let legacy = match xdg_config_home {
+        Some(xdg) if !xdg.as_os_str().is_empty() => xdg.join("sotes").join("config.toml"),
+        _ => home.join(".config").join("sotes").join("config.toml"),
+    };
+    if fs::symlink_metadata(&legacy).is_ok() {
+        return legacy;
+    }
+    primary
+}
+
+fn resolve_default_data_dir(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
+    let primary = home.join(".sotes");
+    if has_runtime_data(&primary) {
+        return primary;
+    }
+    let legacy = match xdg_data_home {
+        Some(xdg) if !xdg.as_os_str().is_empty() => xdg.join("sotes"),
+        _ => home.join(".local").join("share").join("sotes"),
+    };
+    if has_runtime_data(&legacy) {
+        return legacy;
+    }
+    primary
+}
+
+fn has_runtime_data(dir: &Path) -> bool {
+    dir.join("meetings.sqlite").exists()
+        || dir.join("meetings").is_dir()
+        || dir.join("models").is_dir()
+        || dir.join("engines").is_dir()
 }
 
 pub fn expand_path(raw: &str) -> PathBuf {
@@ -493,6 +527,77 @@ embedding = "{}"
         assert_eq!(cfg.save()?, SaveOutcome::ReadOnlySymlink);
         assert!(fs::symlink_metadata(&link_path)?.file_type().is_symlink());
         assert_eq!(fs::read_to_string(&store_file)?, "language = \"ko\"\n");
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_to_dot_sotes_for_fresh_install() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let xdg_cfg = home.join("xdg-config");
+        let xdg_data = home.join("xdg-data");
+
+        assert_eq!(
+            resolve_default_config_path(home, None),
+            home.join(".sotes").join("config.toml")
+        );
+        assert_eq!(
+            resolve_default_config_path(home, Some(&xdg_cfg)),
+            home.join(".sotes").join("config.toml")
+        );
+        assert_eq!(resolve_default_data_dir(home, None), home.join(".sotes"));
+        assert_eq!(
+            resolve_default_data_dir(home, Some(&xdg_data)),
+            home.join(".sotes")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_legacy_xdg_config_and_data_until_dot_sotes_is_present() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+
+        let legacy_cfg_dir = home.join(".config").join("sotes");
+        fs::create_dir_all(&legacy_cfg_dir)?;
+        let legacy_cfg = legacy_cfg_dir.join("config.toml");
+        fs::write(&legacy_cfg, "language = \"ko\"\n")?;
+        assert_eq!(resolve_default_config_path(home, None), legacy_cfg);
+
+        let legacy_data_dir = home.join(".local").join("share").join("sotes");
+        fs::create_dir_all(&legacy_data_dir)?;
+        fs::write(legacy_data_dir.join("meetings.sqlite"), b"")?;
+        assert_eq!(resolve_default_data_dir(home, None), legacy_data_dir);
+
+        // Creating ~/.sotes/config.toml switches config path to ~/.sotes/config.toml,
+        // but keeps legacy data dir until runtime data exists under ~/.sotes/.
+        let dot_sotes = home.join(".sotes");
+        fs::create_dir_all(&dot_sotes)?;
+        let primary_cfg = dot_sotes.join("config.toml");
+        fs::write(&primary_cfg, "language = \"en\"\n")?;
+        assert_eq!(resolve_default_config_path(home, None), primary_cfg);
+        assert_eq!(resolve_default_data_dir(home, None), legacy_data_dir);
+
+        // Once runtime data exists in ~/.sotes, ~/.sotes wins for data too.
+        fs::write(dot_sotes.join("meetings.sqlite"), b"")?;
+        assert_eq!(resolve_default_data_dir(home, None), dot_sotes);
+
+        // Custom XDG env paths are also honored when populated.
+        let custom_home = home.join("custom");
+        let custom_xdg_cfg = home.join("custom-xdg-cfg");
+        let custom_xdg_data = home.join("custom-xdg-data");
+        fs::create_dir_all(custom_xdg_cfg.join("sotes"))?;
+        let custom_legacy_cfg = custom_xdg_cfg.join("sotes").join("config.toml");
+        fs::write(&custom_legacy_cfg, "language = \"ja\"\n")?;
+        fs::create_dir_all(custom_xdg_data.join("sotes").join("models"))?;
+        assert_eq!(
+            resolve_default_config_path(&custom_home, Some(&custom_xdg_cfg)),
+            custom_legacy_cfg
+        );
+        assert_eq!(
+            resolve_default_data_dir(&custom_home, Some(&custom_xdg_data)),
+            custom_xdg_data.join("sotes")
+        );
         Ok(())
     }
 }

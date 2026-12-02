@@ -148,7 +148,8 @@ pub fn print_doctor_report(workspace: &Workspace) -> Result<()> {
         || report.whisper_model.is_none();
     if missing_required {
         println!(
-            "\n누락된 구성 요소가 있습니다. ~/.config/sotes/config.toml 에서 경로를 지정하거나 아래 명령으로 다운로드할 수 있습니다:"
+            "\n누락된 구성 요소가 있습니다. {} 에서 경로를 지정하거나 아래 명령으로 다운로드할 수 있습니다:",
+            report.config_path.display()
         );
         println!("  sotes config --init");
         println!("  sotes setup");

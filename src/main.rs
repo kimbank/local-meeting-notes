@@ -31,11 +31,11 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
     about = "오프라인 회의 녹음 · 음성 전사 · 화자 분리 TUI"
 )]
 struct Cli {
-    /// 설정 파일 경로 (기본값: $XDG_CONFIG_HOME/sotes/config.toml 또는 ~/.config/sotes/config.toml)
+    /// 설정 파일 경로 (기본값: ~/.sotes/config.toml; 기존 XDG 설정이 있으면 유지)
     #[arg(short, long, global = true, env = "SOTES_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// 회의 녹음 및 SQLite 저장 폴더 (기본값: $XDG_DATA_HOME/sotes 또는 ~/.local/share/sotes)
+    /// 회의 녹음 및 SQLite 저장 폴더 (기본값: ~/.sotes; 기존 XDG 데이터가 있으면 유지)
     #[arg(long, global = true, env = "SOTES_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
 

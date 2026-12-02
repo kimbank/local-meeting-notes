@@ -112,7 +112,7 @@ impl FileBrowserState {
                     let Some(name) = item.file_name().to_str().map(str::to_owned) else {
                         continue;
                     };
-                    if name.starts_with('.') && !matches!(name.as_str(), ".local" | ".cache") {
+                    if name.starts_with('.') && !matches!(name.as_str(), ".sotes" | ".local" | ".cache") {
                         continue;
                     }
                     let Ok(meta) = item.metadata() else {
