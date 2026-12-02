@@ -1,17 +1,18 @@
 use crate::{
     app::{
-        AppState, FileBrowserState, Focus, Modal, NoteModalState, SettingsSection, SettingsState,
-        SetupProgressState, SpeakerModalState, TranscriptEditState,
+        AppState, FileBrowserState, Focus, Modal, ModalClick, NoteModalState, SettingsSection,
+        SettingsState, SetupProgressState, SpeakerModalState, TranscriptEditState, UiAction,
     },
     config::SUPPORTED_LANGUAGE_PRESETS,
     store::{AccentColor, Meeting},
     transcript::{clock, format_date_millis, group_live_transcript, DisplayTurn},
+    workspace::ModelSlot,
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap},
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -37,8 +38,183 @@ fn speaker_color(id: u32) -> Color {
     }
 }
 
+fn point_in_rect(rect: Rect, pos: Option<(u16, u16)>) -> bool {
+    let Some((x, y)) = pos else {
+        return false;
+    };
+    rect.width > 0
+        && rect.height > 0
+        && x >= rect.x
+        && x < rect.x + rect.width
+        && y >= rect.y
+        && y < rect.y + rect.height
+}
+
+#[derive(Clone, Copy)]
+struct Chip<'a, T: Copy> {
+    label: &'a str,
+    target: T,
+    accent_key: bool,
+    destructive: bool,
+}
+
+impl<'a, T: Copy> Chip<'a, T> {
+    fn new(label: &'a str, target: T) -> Self {
+        Self {
+            label,
+            target,
+            accent_key: true,
+            destructive: false,
+        }
+    }
+
+    fn subtle(label: &'a str, target: T) -> Self {
+        Self {
+            label,
+            target,
+            accent_key: false,
+            destructive: false,
+        }
+    }
+
+    fn destructive(label: &'a str, target: T) -> Self {
+        Self {
+            label,
+            target,
+            accent_key: false,
+            destructive: true,
+        }
+    }
+}
+
+fn chip_spans<T: Copy>(
+    chip: &Chip<'_, T>,
+    hovered: bool,
+    accent: Color,
+    active_fg: Color,
+) -> Vec<Span<'static>> {
+    if hovered {
+        let (bg, fg) = if chip.destructive {
+            (Color::Rgb(220, 68, 84), Color::White)
+        } else {
+            (accent, active_fg)
+        };
+        return vec![Span::styled(
+            chip.label.to_owned(),
+            Style::default().bg(bg).fg(fg).add_modifier(Modifier::BOLD),
+        )];
+    }
+
+    let bg = Color::Rgb(35, 38, 46);
+    if chip.destructive {
+        return vec![Span::styled(
+            chip.label.to_owned(),
+            Style::default().bg(bg).fg(Color::Rgb(248, 113, 113)),
+        )];
+    }
+
+    if chip.accent_key {
+        if let Some(close) = chip.label.find(']') {
+            let (key_part, rest) = chip.label.split_at(close + 1);
+            let mut spans = vec![Span::styled(
+                key_part.to_owned(),
+                Style::default()
+                    .bg(bg)
+                    .fg(accent)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !rest.is_empty() {
+                spans.push(Span::styled(
+                    rest.to_owned(),
+                    Style::default().bg(bg).fg(Color::Rgb(226, 232, 240)),
+                ));
+            }
+            return spans;
+        }
+    }
+
+    let fg = if chip.accent_key {
+        accent
+    } else {
+        Color::Gray
+    };
+    vec![Span::styled(chip.label.to_owned(), Style::default().bg(bg).fg(fg))]
+}
+
+fn render_chip_row<T: Copy>(
+    frame: &mut Frame,
+    area: Rect,
+    chips: &[Chip<'_, T>],
+    right_align: bool,
+    hover_pos: Option<(u16, u16)>,
+    accent: Color,
+    active_fg: Color,
+    out_hits: &mut Vec<(Rect, T)>,
+) {
+    if area.width == 0 || area.height == 0 || chips.is_empty() {
+        return;
+    }
+
+    let mut chosen: Vec<&Chip<'_, T>> = Vec::new();
+    let mut total_w = 0u16;
+    for chip in chips {
+        let w = UnicodeWidthStr::width(chip.label) as u16;
+        if w == 0 {
+            continue;
+        }
+        let gap = if chosen.is_empty() { 0 } else { 1 };
+        if total_w + gap + w > area.width {
+            break;
+        }
+        chosen.push(chip);
+        total_w += gap + w;
+    }
+    if chosen.is_empty() {
+        return;
+    }
+
+    let start_x = if right_align {
+        area.x + area.width.saturating_sub(total_w)
+    } else {
+        area.x
+    };
+
+    let mut x = start_x;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (idx, chip) in chosen.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+            x += 1;
+        }
+        let w = UnicodeWidthStr::width(chip.label) as u16;
+        let rect = Rect::new(x, area.y, w, 1);
+        let hovered = point_in_rect(rect, hover_pos);
+        spans.extend(chip_spans(chip, hovered, accent, active_fg));
+        out_hits.push((rect, chip.target));
+        x += w;
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(start_x, area.y, total_w, 1),
+    );
+}
+
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
+    let prev_hovered_turn = if app.modal.is_none() && app.context_menu.is_none() {
+        app.hover_pos
+            .filter(|&(c, r)| point_in_rect(app.regions.detail_body, Some((c, r))))
+            .and_then(|(_, r)| {
+                app.regions
+                    .turn_rows
+                    .iter()
+                    .find(|(y0, y1, _, _)| r >= *y0 && r <= *y1)
+                    .map(|t| t.2)
+            })
+    } else {
+        None
+    };
     app.regions = Default::default();
 
     let chunks = Layout::default()
@@ -51,26 +227,52 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         .split(area);
 
     draw_top_bar(frame, app, chunks[0]);
-    draw_main_body(frame, app, chunks[1]);
+    draw_main_body(frame, app, chunks[1], prev_hovered_turn);
     draw_bottom_bar(frame, app, chunks[2]);
 
     if let Some(modal) = app.modal.clone() {
         draw_modal(frame, app, &modal, area);
-    } else if app.searching {
-        // Place terminal cursor at sidebar search input.
-        let sidebar_width = if area.width >= 90 { 36 } else { area.width * 36 / 100 };
-        let inner_x = chunks[1].x + 1 + 6; // border + "/ 검색: "
-        let max_cols = sidebar_width.saturating_sub(9).max(1);
+    } else if app.context_menu.is_some() {
+        draw_context_menu(frame, app, area);
+    } else if app.searching && !app.sidebar_collapsed && app.regions.search_box.width > 7 {
+        let sb = app.regions.search_box;
+        let inner_x = sb.x + 6; // "검색: "
+        let max_cols = sb.width.saturating_sub(7).max(1);
         let (_, rel_col) = app.search_query.visible_slice(max_cols);
         frame.set_cursor_position(Position::new(
-            (inner_x + rel_col).min(chunks[1].x + sidebar_width.saturating_sub(2)),
-            chunks[1].y + 1,
+            (inner_x + rel_col).min(sb.x + sb.width.saturating_sub(1)),
+            sb.y,
         ));
     }
 }
 
-fn draw_top_bar(frame: &mut Frame, app: &AppState, area: Rect) {
+fn draw_top_bar(frame: &mut Frame, app: &mut AppState, area: Rect) {
+    if area.width == 0 || area.height < 2 {
+        return;
+    }
     let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
+
+    let row0 = Rect::new(area.x, area.y, area.width, 1);
+    let toggle_label = if app.sidebar_collapsed {
+        "[▶ 목록]"
+    } else {
+        "[◀ 목록]"
+    };
+    let right_chips = [
+        Chip::subtle(toggle_label, UiAction::ToggleSidebar),
+        Chip::subtle("[?] 도움말", UiAction::OpenHelp),
+        Chip::subtle("[S] 설정", UiAction::OpenSettings),
+    ];
+    let right_budget = 28u16.min(row0.width);
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(right_budget)])
+        .split(row0);
+
     let mut top_spans = vec![
         Span::styled("▌▌▌ ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
         Span::styled("Sotes", Style::default().add_modifier(Modifier::BOLD)),
@@ -113,63 +315,136 @@ fn draw_top_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ));
     }
 
-    let right_hint = "[?] 도움말  [S] 설정";
-    let left_len: usize = top_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-    let right_len = UnicodeWidthStr::width(right_hint);
-    let gap = usize::from(area.width).saturating_sub(left_len + right_len);
-    if gap > 0 {
-        top_spans.push(Span::raw(" ".repeat(gap)));
-        top_spans.push(Span::styled(right_hint, Style::default().fg(Color::Gray)));
-    }
+    frame.render_widget(Paragraph::new(Line::from(top_spans)), top_cols[0]);
+    render_chip_row(
+        frame,
+        top_cols[1],
+        &right_chips,
+        true,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.buttons,
+    );
 
-    let mut status_spans = Vec::new();
+    let row1 = Rect::new(area.x, area.y + 1, area.width, 1);
     let ffmpeg_ok = !app.overview.missing_engines.iter().any(|e| e == "ffmpeg");
     let whisper_ok = !app.overview.missing_engines.iter().any(|e| e == "whisper-cli");
-    status_spans.push(Span::styled(
-        format!(
-            "언어: {} · Whisper {} · FFmpeg {} · 모델 {} · 참여자분리 {}",
-            app.overview.language,
-            if whisper_ok { "✓" } else { "✗" },
-            if ffmpeg_ok { "✓" } else { "✗" },
-            if app.overview.models_ready { "✓" } else { "✗" },
-            if app.overview.speaker_engine_ready && app.overview.speaker_models_ready {
-                "✓"
-            } else {
-                "미설정"
-            },
-        ),
-        Style::default().fg(Color::DarkGray),
-    ));
-    if app.setup_needed() {
-        status_spans.push(Span::styled(
-            "   │  [D] 자동 다운로드  [m] 모델 파일 지정",
-            Style::default().fg(Color::Rgb(234, 179, 8)),
-        ));
-    }
-
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(top_spans), Line::from(status_spans)]),
-        area,
+    let status_text = format!(
+        "언어: {} · Whisper {} · FFmpeg {} · 모델 {} · 참여자분리 {}",
+        app.overview.language,
+        if whisper_ok { "✓" } else { "✗" },
+        if ffmpeg_ok { "✓" } else { "✗" },
+        if app.overview.models_ready { "✓" } else { "✗" },
+        if app.overview.speaker_engine_ready && app.overview.speaker_models_ready {
+            "✓"
+        } else {
+            "미설정"
+        },
     );
+
+    if app.setup_needed() && row1.width > 36 {
+        let setup_chips = [
+            Chip::new("[D] 자동 다운로드", UiAction::StartSetup),
+            Chip::new("[m] 모델 지정", UiAction::PickWhisperModel),
+        ];
+        let chip_budget = 34u16.min(row1.width / 2);
+        let row1_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(chip_budget)])
+            .split(row1);
+        frame.render_widget(
+            Paragraph::new(truncate_display(&status_text, usize::from(row1_cols[0].width)))
+                .style(Style::default().fg(Color::DarkGray)),
+            row1_cols[0],
+        );
+        render_chip_row(
+            frame,
+            row1_cols[1],
+            &setup_chips,
+            true,
+            hover,
+            accent,
+            active_fg,
+            &mut app.regions.buttons,
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(truncate_display(&status_text, usize::from(row1.width)))
+                .style(Style::default().fg(Color::DarkGray)),
+            row1,
+        );
+    }
 }
 
-fn draw_main_body(frame: &mut Frame, app: &mut AppState, area: Rect) {
-    let sidebar_constraint = if area.width >= 90 {
-        Constraint::Length(36)
-    } else {
-        Constraint::Percentage(36)
-    };
+fn draw_main_body(
+    frame: &mut Frame,
+    app: &mut AppState,
+    area: Rect,
+    hovered_turn: Option<usize>,
+) {
+    app.regions.main_area = area;
+    if app.sidebar_collapsed || area.width < AppState::MIN_SIDEBAR_WIDTH + AppState::MIN_DETAIL_WIDTH + 1 {
+        app.regions.sidebar_area = Rect::default();
+        app.regions.divider = Rect::default();
+        app.regions.detail_area = area;
+        draw_detail(frame, app, area, hovered_turn);
+        return;
+    }
+
+    let sidebar_w = app.resolved_sidebar_width(area.width);
     let panes = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([sidebar_constraint, Constraint::Min(30)])
+        .constraints([
+            Constraint::Length(sidebar_w),
+            Constraint::Length(1),
+            Constraint::Min(AppState::MIN_DETAIL_WIDTH),
+        ])
         .split(area);
 
+    app.regions.sidebar_area = panes[0];
+    app.regions.detail_area = panes[2];
+    let div = panes[1];
+    let hit_x = div.x.saturating_sub(1).max(area.x);
+    let hit_w = 3u16.min((area.x + area.width).saturating_sub(hit_x));
+    app.regions.divider = Rect::new(hit_x, div.y, hit_w, div.height);
+
+    let divider_active = app.dragging_divider || app.is_hovered(app.regions.divider);
     draw_sidebar(frame, app, panes[0]);
-    draw_detail(frame, app, panes[1]);
+    draw_divider(frame, div, divider_active, accent_rgb(app.overview.accent));
+    draw_detail(frame, app, panes[2], hovered_turn);
+}
+
+fn draw_divider(frame: &mut Frame, area: Rect, active: bool, accent: Color) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mid = area.height / 2;
+    let style = if active {
+        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let line_ch = if active { "┃" } else { "│" };
+    let lines: Vec<Line<'static>> = (0..area.height)
+        .map(|row| {
+            let glyph = if row == mid || (area.height >= 6 && row + 1 == mid) {
+                "⋮"
+            } else {
+                line_ch
+            };
+            Line::from(Span::styled(glyph, style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
     let border_style = if app.focus == Focus::Sidebar {
         Style::default().fg(accent)
     } else {
@@ -197,6 +472,8 @@ fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
         .split(inner);
 
     // Search line
+    app.regions.search_box = chunks[0];
+    let search_hovered = !app.searching && app.is_hovered(chunks[0]);
     let (query_vis, _) = app
         .search_query
         .visible_slice(chunks[0].width.saturating_sub(7).max(1));
@@ -208,7 +485,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
     } else if app.search_query.as_str().is_empty() {
         Line::from(Span::styled(
             "[/] 제목 검색...",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(if search_hovered { Color::Gray } else { Color::DarkGray }),
         ))
     } else {
         Line::from(vec![
@@ -216,7 +493,12 @@ fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
             Span::raw(query_vis),
         ])
     };
-    frame.render_widget(Paragraph::new(search_line), chunks[0]);
+    let search_widget = if search_hovered {
+        Paragraph::new(search_line).style(Style::default().bg(Color::Rgb(30, 32, 40)))
+    } else {
+        Paragraph::new(search_line)
+    };
+    frame.render_widget(search_widget, chunks[0]);
 
     // Meeting rows (2 lines per meeting)
     app.regions.sidebar_list = chunks[1];
@@ -239,9 +521,24 @@ fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let mut items = Vec::new();
     for meeting in filtered.iter().skip(app.sidebar_scroll).take(items_per_page) {
         let is_selected = selected_id.as_deref() == Some(meeting.id.as_str());
-        let marker = if is_selected { "▌" } else { " " };
+        let row_rect = Rect::new(
+            chunks[1].x,
+            y,
+            chunks[1].width,
+            2.min((chunks[1].y + chunks[1].height).saturating_sub(y)),
+        );
+        let is_hovered = !is_selected && point_in_rect(row_rect, hover);
+        let marker = if is_selected {
+            "▌"
+        } else if is_hovered {
+            "▎"
+        } else {
+            " "
+        };
         let marker_style = if is_selected {
             Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        } else if is_hovered {
+            Style::default().fg(Color::Gray)
         } else {
             Style::default()
         };
@@ -278,6 +575,8 @@ fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
 
         let row_bg = if is_selected {
             Style::default().bg(Color::Rgb(42, 44, 52))
+        } else if is_hovered {
+            Style::default().bg(Color::Rgb(30, 32, 40))
         } else {
             Style::default()
         };
@@ -315,19 +614,26 @@ fn draw_sidebar(frame: &mut Frame, app: &mut AppState, area: Rect) {
         frame.render_widget(List::new(items), chunks[1]);
     }
 
-    // Sidebar bottom action hint
-    let rec_hint = if app.overview.recording_status == "recording" {
-        "[r] 녹음종료"
+    // Sidebar bottom action chips
+    let rec_label = if app.overview.recording_status == "recording" {
+        "[r] 종료"
     } else {
         "[r] 녹음"
     };
-    let footer_text = truncate_display(
-        &format!("{rec_hint}  [i] 가져오기  [d] 삭제"),
-        usize::from(chunks[2].width),
-    );
-    frame.render_widget(
-        Paragraph::new(footer_text).style(Style::default().fg(Color::Gray)),
+    let footer_chips = [
+        Chip::new(rec_label, UiAction::ToggleRecording),
+        Chip::new("[i] 가져오기", UiAction::OpenImport),
+        Chip::destructive("[d] 삭제", UiAction::DeleteMeeting),
+    ];
+    render_chip_row(
+        frame,
         chunks[2],
+        &footer_chips,
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.buttons,
     );
 }
 
@@ -365,8 +671,17 @@ fn meeting_compact_status(meeting: &Meeting, app: &AppState) -> Span<'static> {
     }
 }
 
-fn draw_detail(frame: &mut Frame, app: &mut AppState, area: Rect) {
+fn draw_detail(
+    frame: &mut Frame,
+    app: &mut AppState,
+    area: Rect,
+    hovered_turn: Option<usize>,
+) {
     let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
     let border_style = if app.focus == Focus::Detail {
         Style::default().fg(accent)
     } else {
@@ -416,6 +731,13 @@ fn draw_detail(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let note_area = (note_height > 0).then(|| sections[idx]);
 
     let Some(meeting) = app.selected_meeting().cloned() else {
+        let intro_h = 5.min(body_area.height);
+        let btn_row = Rect::new(
+            body_area.x,
+            body_area.y.saturating_add(intro_h + 1),
+            body_area.width,
+            1,
+        );
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
@@ -423,27 +745,50 @@ fn draw_detail(frame: &mut Frame, app: &mut AppState, area: Rect) {
                     Style::default().add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("• [i] M4A, MP3 또는 WAV 파일 가져오기 (터미널로 파일 드래그 가능)"),
-                Line::from("• [r] 마이크 녹음 시작 (실시간 임시 전사 + 종료 후 화자 분리)"),
-                Line::from("• [D] 필요한 실행 엔진과 로컬 모델 자동 설치"),
+                Line::from("• M4A, MP3 또는 WAV 파일 가져오기 (터미널로 파일 드래그 가능)"),
+                Line::from("• 마이크 녹음 시작 (실시간 임시 전사 + 종료 후 화자 분리)"),
+                Line::from("• 필요한 실행 엔진과 로컬 모델 자동 설치"),
             ])
             .wrap(Wrap { trim: false }),
-            body_area,
+            Rect::new(body_area.x, body_area.y, body_area.width, intro_h),
         );
+        if btn_row.y < body_area.y + body_area.height {
+            let chips = [
+                Chip::new("[i] 파일 가져오기", UiAction::OpenImport),
+                Chip::new("[r] 마이크 녹음", UiAction::ToggleRecording),
+                Chip::new("[D] 자동 설치", UiAction::StartSetup),
+            ];
+            render_chip_row(
+                frame,
+                btn_row,
+                &chips,
+                false,
+                hover,
+                accent,
+                active_fg,
+                &mut app.regions.buttons,
+            );
+        }
         return;
     };
 
     draw_detail_header(frame, app, &meeting, header_area);
     app.regions.detail_body = body_area;
-    draw_detail_body(frame, app, &meeting, body_area);
+    draw_detail_body(frame, app, &meeting, body_area, hovered_turn);
 
     if let Some(n_area) = note_area {
+        app.regions.pinned_note_area = n_area;
+        let note_hovered = point_in_rect(n_area, hover);
         let note_block = Block::default()
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(" 고정 메모 ([n] 편집 · Ctrl+P 고정 해제) ");
+            .border_style(Style::default().fg(if note_hovered {
+                accent
+            } else {
+                Color::DarkGray
+            }))
+            .title(" 고정 메모 ([n] / 클릭으로 편집 · Ctrl+P 고정 해제) ");
         let note_text = if meeting.note.trim().is_empty() {
-            "메모가 비어 있습니다. [n] 키로 입력하세요.".to_owned()
+            "메모가 비어 있습니다. [n] 키 또는 클릭으로 입력하세요.".to_owned()
         } else {
             meeting.note.clone()
         };
@@ -456,8 +801,16 @@ fn draw_detail(frame: &mut Frame, app: &mut AppState, area: Rect) {
     }
 }
 
-fn draw_setup_banner(frame: &mut Frame, app: &AppState, area: Rect) {
-    let mut lines = Vec::new();
+fn draw_setup_banner(frame: &mut Frame, app: &mut AppState, area: Rect) {
+    if area.height < 2 || area.width == 0 {
+        return;
+    }
+    let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
+
     let headline = if !app.overview.missing_engines.is_empty() {
         format!(
             "⚠ 실행 엔진이 필요합니다: {}",
@@ -466,21 +819,48 @@ fn draw_setup_banner(frame: &mut Frame, app: &AppState, area: Rect) {
     } else {
         "⚠ Whisper 모델 파일(.bin)이 필요합니다".into()
     };
-    lines.push(Line::from(Span::styled(
-        headline,
-        Style::default()
-            .fg(Color::Rgb(250, 204, 21))
-            .add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(Span::styled(
-        "  [m] 로컬 모델 파일 직접 지정(복사 없음)   [D] 기본 모델 자동 다운로드   [S] 설정",
-        Style::default().fg(Color::Gray),
-    )));
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            headline,
+            Style::default()
+                .fg(Color::Rgb(250, 204, 21))
+                .add_modifier(Modifier::BOLD),
+        ))),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    let chips = [
+        Chip::new("[m] 모델 파일 지정", UiAction::PickWhisperModel),
+        Chip::new("[D] 기본 모델 다운로드", UiAction::StartSetup),
+        Chip::new("[S] 설정", UiAction::OpenSettings),
+    ];
+    let chip_row = Rect::new(
+        area.x.saturating_add(2),
+        area.y + 1,
+        area.width.saturating_sub(2),
+        1,
+    );
+    render_chip_row(
+        frame,
+        chip_row,
+        &chips,
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.buttons,
+    );
 }
 
-fn draw_detail_header(frame: &mut Frame, app: &AppState, meeting: &Meeting, area: Rect) {
+fn draw_detail_header(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, area: Rect) {
+    if area.height < 4 || area.width == 0 {
+        return;
+    }
     let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
+
     let mut meta_spans = vec![Span::styled(
         format_date_millis(meeting.created_at),
         Style::default().fg(Color::Gray),
@@ -551,46 +931,110 @@ fn draw_detail_header(frame: &mut Frame, app: &AppState, meeting: &Meeting, area
         _ => {}
     }
 
-    let note_indicator = if meeting.note.trim().is_empty() {
-        ""
-    } else {
-        "  [📝 메모]"
-    };
-    let title_line = Line::from(vec![
-        Span::styled(
-            truncate_display(&meeting.title, usize::from(area.width).saturating_sub(12)),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(note_indicator, Style::default().fg(Color::Rgb(234, 179, 8))),
-    ]);
+    frame.render_widget(
+        Paragraph::new(Line::from(meta_spans)),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
 
-    let actions = if meeting.status == "recording" {
-        "[r] 녹음 종료   [n] 메모   [S] 설정"
-    } else if meeting.status == "ready" {
-        "[c] 전사복사  [y] 요약복사  [Y] 파일복사  [n] 메모  [e] 편집  [t] 제목  [p] 참여자"
+    let title_row = Rect::new(area.x, area.y + 1, area.width, 1);
+    if !meeting.note.trim().is_empty() && title_row.width > 18 {
+        let note_budget = 11u16;
+        let t_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(6), Constraint::Length(note_budget)])
+            .split(title_row);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_display(&meeting.title, usize::from(t_cols[0].width)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ))),
+            t_cols[0],
+        );
+        let note_chip = [Chip::new("[📝 메모]", UiAction::OpenNote)];
+        render_chip_row(
+            frame,
+            t_cols[1],
+            &note_chip,
+            true,
+            hover,
+            accent,
+            active_fg,
+            &mut app.regions.buttons,
+        );
     } else {
-        "[R/P] 재시도/시작  [n] 메모  [Y] 파일복사  [d] 삭제"
-    };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_display(&meeting.title, usize::from(area.width)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ))),
+            title_row,
+        );
+    }
+
+    let action_row = Rect::new(area.x, area.y + 2, area.width, 1);
+    let mut chips: Vec<Chip<'static, UiAction>> = Vec::new();
+    if meeting.status == "recording" {
+        chips.push(Chip::destructive("[r] 녹음 종료", UiAction::ToggleRecording));
+        chips.push(Chip::new("[n] 메모", UiAction::OpenNote));
+        chips.push(Chip::new("[S] 설정", UiAction::OpenSettings));
+    } else if meeting.status == "ready" {
+        chips.push(Chip::new("[c] 전사복사", UiAction::CopyTranscript));
+        chips.push(Chip::new("[y] 요약복사", UiAction::CopySummary));
+        chips.push(Chip::new("[Y] 파일복사", UiAction::CopyAudio));
+        chips.push(Chip::new("[n] 메모", UiAction::OpenNote));
+        chips.push(Chip::new("[e] 편집", UiAction::EditTranscript));
+        chips.push(Chip::new("[t] 제목", UiAction::EditTitle));
+        chips.push(Chip::new("[p] 참여자", UiAction::OpenSpeaker));
+        if meeting.diarization.status.as_deref() == Some("failed") {
+            chips.push(Chip::new("[a] 화자재시도", UiAction::RetrySpeakers));
+        }
+    } else {
+        if matches!(meeting.status.as_str(), "waiting" | "failed") {
+            let label = if meeting.status == "waiting" {
+                "[P] 전사시작"
+            } else {
+                "[R] 재시도"
+            };
+            chips.push(Chip::new(label, UiAction::RetryOrStart));
+        }
+        chips.push(Chip::new("[n] 메모", UiAction::OpenNote));
+        chips.push(Chip::new("[Y] 파일복사", UiAction::CopyAudio));
+        chips.push(Chip::destructive("[d] 삭제", UiAction::DeleteMeeting));
+    }
+    render_chip_row(
+        frame,
+        action_row,
+        &chips,
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.buttons,
+    );
 
     let sep = "─".repeat(usize::from(area.width));
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(meta_spans),
-            title_line,
-            Line::from(Span::styled(
-                truncate_display(actions, usize::from(area.width)),
-                Style::default().fg(accent),
-            )),
-            Line::from(Span::styled(sep, Style::default().fg(Color::DarkGray))),
-        ]),
-        area,
+        Paragraph::new(Span::styled(sep, Style::default().fg(Color::DarkGray))),
+        Rect::new(area.x, area.y + 3, area.width, 1),
     );
 }
 
-fn draw_detail_body(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, area: Rect) {
+fn draw_detail_body(
+    frame: &mut Frame,
+    app: &mut AppState,
+    meeting: &Meeting,
+    area: Rect,
+    hovered_turn: Option<usize>,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+
+    let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
 
     if meeting.status == "recording" {
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -646,18 +1090,32 @@ fn draw_detail_body(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, ar
             .error
             .as_deref()
             .unwrap_or("전사 작업을 완료하지 못했습니다.");
+        let msg_h = area.height.saturating_sub(2).max(1);
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    reason,
-                    Style::default().fg(Color::Rgb(248, 113, 113)),
-                )),
-                Line::from(""),
-                Line::from("[R] 키를 눌러 전사를 다시 시도할 수 있습니다."),
-            ])
+            Paragraph::new(Line::from(Span::styled(
+                reason,
+                Style::default().fg(Color::Rgb(248, 113, 113)),
+            )))
             .wrap(Wrap { trim: false }),
-            area,
+            Rect::new(area.x, area.y, area.width, msg_h),
         );
+        if area.height >= 3 {
+            let btn_row = Rect::new(area.x, area.y + 2, area.width, 1);
+            let chips = [
+                Chip::new("[R] 전사 재시도", UiAction::RetryOrStart),
+                Chip::new("[S] 설정 열기", UiAction::OpenSettings),
+            ];
+            render_chip_row(
+                frame,
+                btn_row,
+                &chips,
+                false,
+                hover,
+                accent,
+                active_fg,
+                &mut app.regions.buttons,
+            );
+        }
         return;
     }
 
@@ -666,15 +1124,29 @@ fn draw_detail_body(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, ar
             .error
             .as_deref()
             .unwrap_or("원본을 저장했습니다. 모델과 실행 엔진이 준비되면 전사할 수 있습니다.");
+        let msg_h = area.height.saturating_sub(2).max(1);
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(msg),
-                Line::from(""),
-                Line::from("[P] 전사 시작   │   [m] 모델 파일 지정   │   [D] 자동 다운로드"),
-            ])
-            .wrap(Wrap { trim: false }),
-            area,
+            Paragraph::new(msg).wrap(Wrap { trim: false }),
+            Rect::new(area.x, area.y, area.width, msg_h),
         );
+        if area.height >= 3 {
+            let btn_row = Rect::new(area.x, area.y + 2, area.width, 1);
+            let chips = [
+                Chip::new("[P] 전사 시작", UiAction::RetryOrStart),
+                Chip::new("[m] 모델 파일 지정", UiAction::PickWhisperModel),
+                Chip::new("[D] 자동 다운로드", UiAction::StartSetup),
+            ];
+            render_chip_row(
+                frame,
+                btn_row,
+                &chips,
+                false,
+                hover,
+                accent,
+                active_fg,
+                &mut app.regions.buttons,
+            );
+        }
         return;
     }
 
@@ -709,8 +1181,6 @@ fn draw_detail_body(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, ar
         app.selected_turn_idx = turns.len() - 1;
     }
 
-    let accent_color = accent_rgb(app.overview.accent);
-    let active_fg = contrast_fg(app.overview.accent);
     let playback_time = app.player_snap.position_secs;
     let playback_active = app.player_snap.playing || playback_time > 0.0;
     let active_segment_id = if playback_active {
@@ -729,11 +1199,18 @@ fn draw_detail_body(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, ar
 
     for (turn_idx, turn) in turns.iter().enumerate() {
         let is_selected = turn_idx == app.selected_turn_idx && app.focus == Focus::Detail;
-        let prefix = if is_selected { "▎ " } else { "  " };
+        let is_hovered = !is_selected && hovered_turn == Some(turn_idx);
+        let prefix = if is_selected {
+            "▎ "
+        } else if is_hovered {
+            "┆ "
+        } else {
+            "  "
+        };
         let prefix_style = if is_selected {
-            Style::default()
-                .fg(accent_color)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        } else if is_hovered {
+            Style::default().fg(Color::Gray)
         } else {
             Style::default()
         };
@@ -776,7 +1253,7 @@ fn draw_detail_body(frame: &mut Frame, app: &mut AppState, meeting: &Meeting, ar
             prefix,
             prefix_style,
             active_segment_id,
-            accent_color,
+            accent,
             active_fg,
         );
         rendered_lines.extend(body_lines);
@@ -884,8 +1361,12 @@ fn build_segment_wrapped_lines(
     lines
 }
 
-fn draw_bottom_bar(frame: &mut Frame, app: &AppState, area: Rect) {
+fn draw_bottom_bar(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = (app.modal.is_none() && app.context_menu.is_none())
+        .then_some(app.hover_pos)
+        .flatten();
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
@@ -899,20 +1380,34 @@ fn draw_bottom_bar(frame: &mut Frame, app: &AppState, area: Rect) {
 
     if app.overview.recording_status == "recording" {
         let elapsed = clock(app.overview.recording_elapsed as f64);
+        let prefix = format!(" ● 녹음 진행 중 {elapsed}  ");
+        let prefix_w = (UnicodeWidthStr::width(prefix.as_str()) as u16).min(rows[1].width);
+        let rec_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(prefix_w), Constraint::Min(10)])
+            .split(rows[1]);
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!(" ● 녹음 진행 중 {elapsed} "),
-                    Style::default()
-                        .fg(Color::Rgb(248, 113, 113))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "  [r] 녹음 종료 및 확정 전사 시작",
-                    Style::default().fg(Color::Gray),
-                ),
-            ])),
-            rows[1],
+            Paragraph::new(Span::styled(
+                prefix,
+                Style::default()
+                    .fg(Color::Rgb(248, 113, 113))
+                    .add_modifier(Modifier::BOLD),
+            )),
+            rec_cols[0],
+        );
+        let rec_chips = [Chip::destructive(
+            "[r] 녹음 종료 및 확정 전사 시작",
+            UiAction::ToggleRecording,
+        )];
+        render_chip_row(
+            frame,
+            rec_cols[1],
+            &rec_chips,
+            false,
+            hover,
+            accent,
+            active_fg,
+            &mut app.regions.buttons,
         );
     } else if let Some(meeting) = app.selected_meeting() {
         let total = if app.player_snap.duration_secs > 0.0 {
@@ -928,31 +1423,68 @@ fn draw_bottom_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         };
         let icon = if app.player_snap.playing { "⏸" } else { "▶" };
         let left_label = format!(" {icon} {} ", clock(pos));
-        let right_label = format!(" {}  [Space] 재생  [,/.] ±10s", clock(total));
+        let total_label = format!(" {} ", clock(total));
+        let right_budget = (UnicodeWidthStr::width(total_label.as_str()) + 19) as u16;
 
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(UnicodeWidthStr::width(left_label.as_str()) as u16),
                 Constraint::Min(10),
-                Constraint::Length(UnicodeWidthStr::width(right_label.as_str()) as u16),
+                Constraint::Length(right_budget.min(rows[1].width.saturating_sub(14))),
             ])
             .split(rows[1]);
 
-        frame.render_widget(
-            Paragraph::new(left_label).style(Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-            cols[0],
-        );
+        let play_hovered = point_in_rect(cols[0], hover);
+        let play_style = if play_hovered {
+            Style::default()
+                .bg(accent)
+                .fg(active_fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        };
+        frame.render_widget(Paragraph::new(left_label).style(play_style), cols[0]);
+        app.regions.buttons.push((cols[0], UiAction::TogglePlayback));
+
+        app.regions.player_seekbar = cols[1];
+        app.regions.player_total_secs = total;
+        let seek_active = app.dragging_seekbar || point_in_rect(cols[1], hover);
+        let track_bg = if seek_active {
+            Color::Rgb(68, 72, 86)
+        } else {
+            Color::DarkGray
+        };
         frame.render_widget(
             Gauge::default()
-                .gauge_style(Style::default().fg(accent).bg(Color::DarkGray))
+                .gauge_style(Style::default().fg(accent).bg(track_bg))
                 .ratio(ratio)
                 .label(""),
             cols[1],
         );
+
+        let dur_w = (UnicodeWidthStr::width(total_label.as_str()) as u16).min(cols[2].width);
+        let r_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(dur_w), Constraint::Min(0)])
+            .split(cols[2]);
         frame.render_widget(
-            Paragraph::new(right_label).style(Style::default().fg(Color::Gray)),
-            cols[2],
+            Paragraph::new(total_label).style(Style::default().fg(Color::Gray)),
+            r_cols[0],
+        );
+        let seek_chips = [
+            Chip::subtle("[, -10s]", UiAction::SeekBack),
+            Chip::subtle("[. +10s]", UiAction::SeekForward),
+        ];
+        render_chip_row(
+            frame,
+            r_cols[1],
+            &seek_chips,
+            false,
+            hover,
+            accent,
+            active_fg,
+            &mut app.regions.buttons,
         );
     } else {
         frame.render_widget(
@@ -979,7 +1511,7 @@ fn draw_bottom_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         };
         frame.render_widget(Paragraph::new(format!(" {msg}")).style(style), rows[2]);
     } else {
-        let hints = " [Tab] 창전환  [j/k] 이동  [Enter] 재생  [i] 가져오기  [r] 녹음  [p] 참여자  [e] 편집  [n] 메모  [?] 도움말  [q] 종료";
+        let hints = " [Tab] 창전환  [우클릭/x] 메뉴  [[/]] 폭조절  [\\] 목록숨김  [=] 폭초기화  [?] 도움말  [q] 종료";
         frame.render_widget(
             Paragraph::new(truncate_display(hints, usize::from(area.width)))
                 .style(Style::default().fg(Color::Gray)),
@@ -988,19 +1520,163 @@ fn draw_bottom_bar(frame: &mut Frame, app: &AppState, area: Rect) {
     }
 }
 
-fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
+fn draw_context_menu(frame: &mut Frame, app: &mut AppState, area: Rect) {
+    let Some(mut menu) = app.context_menu.take() else {
+        return;
+    };
+    if menu.items.is_empty() || area.width < 12 || area.height < 5 {
+        return;
+    }
+
     let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let sep_count = menu
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(idx, item)| *idx > 0 && item.separator_before)
+        .count();
+    let inner_h = ((menu.items.len() + sep_count) as u16).max(1);
+
+    let title_w = UnicodeWidthStr::width(menu.title.as_str()) + 4;
+    let max_row_w = menu
+        .items
+        .iter()
+        .map(|item| {
+            let label_w = UnicodeWidthStr::width(item.label);
+            let sc_w = item
+                .shortcut
+                .map_or(0, |s| UnicodeWidthStr::width(s) + 3);
+            2 + label_w + sc_w + 2
+        })
+        .max()
+        .unwrap_or(20);
+    let box_w = ((max_row_w.max(title_w) + 2) as u16)
+        .clamp(24.min(area.width), area.width.saturating_sub(2).max(12));
+    let box_h = (inner_h + 2).min(area.height.saturating_sub(2).max(4));
+
+    let x = menu
+        .anchor_col
+        .min((area.x + area.width).saturating_sub(box_w))
+        .max(area.x);
+    let y = if menu.anchor_row + box_h <= area.y + area.height {
+        menu.anchor_row.max(area.y)
+    } else {
+        menu.anchor_row
+            .saturating_sub(box_h)
+            .min((area.y + area.height).saturating_sub(box_h))
+            .max(area.y)
+    };
+    let popup = Rect::new(x, y, box_w, box_h);
+
+    frame.render_widget(Clear, popup);
+    let title = truncate_display(&menu.title, usize::from(box_w.saturating_sub(4)));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .title(format!(" {title} "));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    menu.popup_rect = popup;
+    menu.item_rows.clear();
+
+    let inner_w = usize::from(inner.width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, item) in menu.items.iter().enumerate() {
+        if lines.len() >= usize::from(inner.height) {
+            break;
+        }
+        if idx > 0 && item.separator_before {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(inner_w),
+                Style::default().fg(Color::DarkGray),
+            )));
+            if lines.len() >= usize::from(inner.height) {
+                break;
+            }
+        }
+        let row_y = inner.y + lines.len() as u16;
+        menu.item_rows.push((row_y, idx));
+
+        let selected = idx == menu.selected;
+        let sc_text = item.shortcut.map_or(String::new(), |s| format!("[{s}]"));
+        let sc_w = UnicodeWidthStr::width(sc_text.as_str());
+        let label_budget = inner_w.saturating_sub(sc_w + 4);
+        let label_vis = truncate_display(item.label, label_budget);
+        let label_w = UnicodeWidthStr::width(label_vis.as_str());
+        let pad = inner_w.saturating_sub(2 + label_w + sc_w + 1);
+
+        let (base_style, sc_style) = if selected {
+            let (bg, fg) = if item.destructive {
+                (Color::Rgb(220, 68, 84), Color::White)
+            } else {
+                (accent, active_fg)
+            };
+            let s = Style::default().bg(bg).fg(fg).add_modifier(Modifier::BOLD);
+            (s, s)
+        } else if item.destructive {
+            (
+                Style::default().fg(Color::Rgb(248, 113, 113)),
+                Style::default().fg(Color::Rgb(248, 113, 113)),
+            )
+        } else {
+            (
+                Style::default().fg(Color::Rgb(226, 232, 240)),
+                Style::default().fg(Color::Gray),
+            )
+        };
+
+        let mut row_spans = vec![
+            Span::styled(format!("  {label_vis}"), base_style),
+            Span::styled(" ".repeat(pad), base_style),
+        ];
+        if !sc_text.is_empty() {
+            row_spans.push(Span::styled(sc_text, sc_style));
+        }
+        row_spans.push(Span::styled(" ", base_style));
+        lines.push(Line::from(row_spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+    app.context_menu = Some(menu);
+}
+
+fn draw_modal(frame: &mut Frame, app: &mut AppState, modal: &Modal, area: Rect) {
+    let accent = accent_rgb(app.overview.accent);
+    let active_fg = contrast_fg(app.overview.accent);
+    let hover = app.hover_pos;
     match modal {
-        Modal::Help => draw_help_modal(frame, accent, area),
+        Modal::Help => draw_help_modal(frame, app, accent, active_fg, hover, area),
         Modal::ImportAudio(browser) => {
-            draw_file_browser_modal(frame, accent, " 녹음 파일 가져오기 (.m4a/.mp3/.wav) ", browser, area);
+            draw_file_browser_modal(
+                frame,
+                app,
+                accent,
+                active_fg,
+                hover,
+                " 녹음 파일 가져오기 (.m4a/.mp3/.wav) ",
+                browser,
+                area,
+            );
         }
         Modal::PickModel { slot, browser } => {
             let title = format!(" {} 경로 지정 (복사 없이 바로 참조) ", slot.label());
-            draw_file_browser_modal(frame, accent, &title, browser, area);
+            draw_file_browser_modal(
+                frame,
+                app,
+                accent,
+                active_fg,
+                hover,
+                &title,
+                browser,
+                area,
+            );
         }
         Modal::NewRecordingTitle(input) => {
             let popup = centered_rect(60, 64, 30, 8, area);
+            app.regions.modal_rect = popup;
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1009,20 +1685,36 @@ fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let (vis, col) = input.visible_slice(inner.width.saturating_sub(2).max(1));
+            let text_h = inner.height.saturating_sub(1);
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from("회의 제목을 입력한 뒤 Enter를 누르세요:"),
                     Line::from(""),
                     Line::from(Span::styled(vis, Style::default().add_modifier(Modifier::BOLD))),
-                    Line::from(""),
-                    Line::from(Span::styled("[Enter] 녹음 시작   [Esc] 취소", Style::default().fg(Color::Gray))),
                 ]),
-                inner,
+                Rect::new(inner.x, inner.y, inner.width, text_h),
             );
+            if inner.height >= 4 {
+                let chips = [
+                    Chip::new("[Enter] 녹음 시작", ModalClick::ConfirmPrimary),
+                    Chip::subtle("[Esc] 취소", ModalClick::CloseModal),
+                ];
+                render_chip_row(
+                    frame,
+                    Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+                    &chips,
+                    false,
+                    hover,
+                    accent,
+                    active_fg,
+                    &mut app.regions.modal_hits,
+                );
+            }
             frame.set_cursor_position(Position::new(inner.x + col, inner.y + 2));
         }
         Modal::ConfirmDelete { title, error, .. } => {
             let popup = centered_rect(60, 64, 30, 9, area);
+            app.regions.modal_rect = popup;
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1036,11 +1728,6 @@ fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
                     "진행 중인 작업은 중단되고, Sotes에 보관된 음성과 전사 기록이 삭제됩니다.",
                     Style::default().fg(Color::Gray),
                 )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[y / Enter] 삭제   [n / Esc] 취소",
-                    Style::default().fg(Color::Rgb(248, 113, 113)).add_modifier(Modifier::BOLD),
-                )),
             ];
             if let Some(err) = error {
                 lines.push(Line::from(Span::styled(
@@ -1048,10 +1735,30 @@ fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
                     Style::default().fg(Color::Rgb(248, 113, 113)),
                 )));
             }
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            frame.render_widget(
+                Paragraph::new(lines).wrap(Wrap { trim: false }),
+                Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
+            );
+            if inner.height >= 4 {
+                let chips = [
+                    Chip::destructive("[y / Enter] 삭제", ModalClick::ConfirmDeleteYes),
+                    Chip::subtle("[n / Esc] 취소", ModalClick::CloseModal),
+                ];
+                render_chip_row(
+                    frame,
+                    Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+                    &chips,
+                    false,
+                    hover,
+                    accent,
+                    active_fg,
+                    &mut app.regions.modal_hits,
+                );
+            }
         }
         Modal::ConfirmQuitRecording => {
-            let popup = centered_rect(60, 60, 30, 8, area);
+            let popup = centered_rect(60, 64, 34, 9, area);
+            app.regions.modal_rect = popup;
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1060,20 +1767,37 @@ fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from("종료하기 전에 현재 녹음을 어떻게 처리할까요?"),
-                    Line::from(""),
-                    Line::from("[s / Enter] 녹음 저장 후 종료"),
-                    Line::from("[x] 녹음 취소 및 삭제 후 종료"),
-                    Line::from("[Esc] 계속 녹음"),
-                ])
-                .wrap(Wrap { trim: false }),
-                inner,
+                Paragraph::new("종료하기 전에 현재 녹음을 어떻게 처리할까요?"),
+                Rect::new(inner.x, inner.y, inner.width, 1),
             );
+            let rows_y = [2u16, 3, 4];
+            let items = [
+                Chip::new("[s / Enter] 녹음 저장 후 종료", ModalClick::ConfirmQuitSave),
+                Chip::destructive("[x] 녹음 취소 및 삭제 후 종료", ModalClick::ConfirmQuitDiscard),
+                Chip::subtle("[Esc] 계속 녹음", ModalClick::CloseModal),
+            ];
+            for (idx, chip) in items.iter().enumerate() {
+                let y = inner.y + rows_y[idx];
+                if y < inner.y + inner.height {
+                    render_chip_row(
+                        frame,
+                        Rect::new(inner.x, y, inner.width, 1),
+                        std::slice::from_ref(chip),
+                        false,
+                        hover,
+                        accent,
+                        active_fg,
+                        &mut app.regions.modal_hits,
+                    );
+                }
+            }
         }
-        Modal::MeetingNote(note) => draw_note_modal(frame, app, accent, note, area),
+        Modal::MeetingNote(note) => {
+            draw_note_modal(frame, app, accent, active_fg, hover, note, area)
+        }
         Modal::EditTitle { input, error, .. } => {
             let popup = centered_rect(66, 72, 30, 9, area);
+            app.regions.modal_rect = popup;
             frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1085,8 +1809,6 @@ fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
             let mut lines = vec![
                 Line::from("새 회의 제목:"),
                 Line::from(Span::styled(vis, Style::default().add_modifier(Modifier::BOLD))),
-                Line::from(""),
-                Line::from(Span::styled("[Enter / Ctrl+S] 저장   [Esc] 취소", Style::default().fg(Color::Gray))),
             ];
             if let Some(err) = error {
                 lines.push(Line::from(Span::styled(
@@ -1094,24 +1816,56 @@ fn draw_modal(frame: &mut Frame, app: &AppState, modal: &Modal, area: Rect) {
                     Style::default().fg(Color::Rgb(248, 113, 113)),
                 )));
             }
-            frame.render_widget(Paragraph::new(lines), inner);
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
+            );
+            if inner.height >= 4 {
+                let chips = [
+                    Chip::new("[Enter / Ctrl+S] 저장", ModalClick::ConfirmPrimary),
+                    Chip::subtle("[Esc] 취소", ModalClick::CloseModal),
+                ];
+                render_chip_row(
+                    frame,
+                    Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+                    &chips,
+                    false,
+                    hover,
+                    accent,
+                    active_fg,
+                    &mut app.regions.modal_hits,
+                );
+            }
             frame.set_cursor_position(Position::new(inner.x + col, inner.y + 1));
         }
-        Modal::EditTranscript(edit) => draw_transcript_edit_modal(frame, accent, edit, area),
-        Modal::SpeakerChange(spk) => draw_speaker_modal(frame, accent, spk, area),
-        Modal::Settings(settings) => draw_settings_modal(frame, app, accent, settings, area),
-        Modal::SetupProgress(progress) => draw_setup_progress_modal(frame, accent, progress, area),
+        Modal::EditTranscript(edit) => {
+            draw_transcript_edit_modal(frame, app, accent, active_fg, hover, edit, area)
+        }
+        Modal::SpeakerChange(spk) => {
+            draw_speaker_modal(frame, app, accent, active_fg, hover, spk, area)
+        }
+        Modal::Settings(settings) => {
+            draw_settings_modal(frame, app, accent, active_fg, hover, settings, area)
+        }
+        Modal::SetupProgress(progress) => {
+            draw_setup_progress_modal(frame, app, accent, active_fg, hover, progress, area)
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_file_browser_modal(
     frame: &mut Frame,
+    app: &mut AppState,
     accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
     title: &str,
     browser: &FileBrowserState,
     area: Rect,
 ) {
     let popup = centered_rect(80, 92, 75, 28, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1129,6 +1883,9 @@ fn draw_file_browser_modal(
         ])
         .split(inner);
 
+    app.regions
+        .modal_hits
+        .push((chunks[0], ModalClick::BrowserFocusInput));
     let input_prefix = if browser.focus_input { "경로입력> " } else { "현재폴더: " };
     let max_cols = chunks[0].width.saturating_sub(11).max(1);
     let (vis, col) = browser.input.visible_slice(max_cols);
@@ -1157,50 +1914,71 @@ fn draw_file_browser_modal(
     } else {
         0
     };
-    let items: Vec<ListItem> = browser
-        .entries
-        .iter()
-        .skip(scroll)
-        .take(list_h)
-        .enumerate()
-        .map(|(offset, entry)| {
-            let idx = scroll + offset;
-            let selected = !browser.focus_input && idx == browser.selected;
-            let style = if selected {
-                Style::default()
-                    .bg(accent)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if entry.is_dir {
-                Style::default().fg(Color::Rgb(96, 165, 250))
-            } else {
-                Style::default()
-            };
-            let suffix = if !entry.is_dir && entry.size > 0 {
-                format!(" ({:.1} MB)", entry.size as f64 / (1024.0 * 1024.0))
-            } else {
-                String::new()
-            };
-            ListItem::new(format!(" {}{suffix}", entry.name)).style(style)
-        })
-        .collect();
+    let mut items: Vec<ListItem> = Vec::new();
+    for (offset, entry) in browser.entries.iter().skip(scroll).take(list_h).enumerate() {
+        let idx = scroll + offset;
+        let row_rect = Rect::new(chunks[1].x, chunks[1].y + offset as u16, chunks[1].width, 1);
+        app.regions
+            .modal_hits
+            .push((row_rect, ModalClick::BrowserRow(idx)));
+        let selected = !browser.focus_input && idx == browser.selected;
+        let hovered = !selected && point_in_rect(row_rect, hover);
+        let style = if selected {
+            Style::default()
+                .bg(accent)
+                .fg(active_fg)
+                .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            Style::default()
+                .bg(Color::Rgb(34, 37, 46))
+                .fg(if entry.is_dir {
+                    Color::Rgb(147, 197, 253)
+                } else {
+                    Color::White
+                })
+        } else if entry.is_dir {
+            Style::default().fg(Color::Rgb(96, 165, 250))
+        } else {
+            Style::default()
+        };
+        let suffix = if !entry.is_dir && entry.size > 0 {
+            format!(" ({:.1} MB)", entry.size as f64 / (1024.0 * 1024.0))
+        } else {
+            String::new()
+        };
+        items.push(ListItem::new(format!(" {}{suffix}", entry.name)).style(style));
+    }
     frame.render_widget(List::new(items), chunks[1]);
 
-    let help = "[Enter] 파일 선택/폴더 이동  [Tab] 경로직접입력(드래그앤드롭 붙여넣기 가능)  [Backspace] 상위  [Esc] 취소";
     let err_line = browser
         .error
         .as_deref()
         .map(|e| Line::from(Span::styled(e, Style::default().fg(Color::Rgb(248, 113, 113)))))
         .unwrap_or_else(|| Line::from(""));
     frame.render_widget(
-        Paragraph::new(vec![
-            err_line,
-            Line::from(Span::styled(
-                truncate_display(help, usize::from(chunks[2].width)),
-                Style::default().fg(Color::Gray),
-            )),
-        ]),
-        chunks[2],
+        Paragraph::new(err_line),
+        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+    );
+    let foot_row = Rect::new(chunks[2].x, chunks[2].y + 1, chunks[2].width, 1);
+    let foot_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .split(foot_row);
+    let help = "클릭: 선택  더블클릭/Enter: 열기  [Tab] 경로직접입력  [Backspace] 상위";
+    frame.render_widget(
+        Paragraph::new(truncate_display(help, usize::from(foot_cols[0].width)))
+            .style(Style::default().fg(Color::Gray)),
+        foot_cols[0],
+    );
+    render_chip_row(
+        frame,
+        foot_cols[1],
+        &[Chip::subtle("[Esc] 닫기", ModalClick::CloseModal)],
+        true,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
     );
 
     if browser.focus_input {
@@ -1210,12 +1988,15 @@ fn draw_file_browser_modal(
 
 fn draw_note_modal(
     frame: &mut Frame,
-    app: &AppState,
+    app: &mut AppState,
     accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
     note: &NoteModalState,
     area: Rect,
 ) {
     let popup = centered_rect(76, 86, 65, 24, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let pin_badge = if app.pinned_note { " [고정됨]" } else { "" };
     let block = Block::default()
@@ -1235,27 +2016,47 @@ fn draw_note_modal(
     let text = Text::from(lines.into_iter().map(Line::from).collect::<Vec<_>>());
     frame.render_widget(Paragraph::new(text), chunks[0]);
 
-    let footer = vec![
-        note.error
-            .as_deref()
-            .map(|e| Line::from(Span::styled(e, Style::default().fg(Color::Rgb(248, 113, 113)))))
-            .unwrap_or_else(|| Line::from("")),
-        Line::from(Span::styled(
-            "[Ctrl+S / Esc] 저장 후 닫기   [Ctrl+P] 상세 화면 하단에 메모 고정",
-            Style::default().fg(Color::Gray),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(footer), chunks[1]);
+    let err_line = note
+        .error
+        .as_deref()
+        .map(|e| Line::from(Span::styled(e, Style::default().fg(Color::Rgb(248, 113, 113)))))
+        .unwrap_or_else(|| Line::from(""));
+    frame.render_widget(
+        Paragraph::new(err_line),
+        Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1),
+    );
+    let pin_label = if app.pinned_note {
+        "[Ctrl+P] 하단 고정 해제"
+    } else {
+        "[Ctrl+P] 하단에 메모 고정"
+    };
+    render_chip_row(
+        frame,
+        Rect::new(chunks[1].x, chunks[1].y + 1, chunks[1].width, 1),
+        &[
+            Chip::new("[Ctrl+S / Esc] 저장 후 닫기", ModalClick::ConfirmPrimary),
+            Chip::subtle(pin_label, ModalClick::NoteTogglePin),
+        ],
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
+    );
     frame.set_cursor_position(Position::new(chunks[0].x + cx, chunks[0].y + cy));
 }
 
 fn draw_transcript_edit_modal(
     frame: &mut Frame,
+    app: &mut AppState,
     accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
     edit: &TranscriptEditState,
     area: Rect,
 ) {
     let popup = centered_rect(82, 96, 65, 24, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1307,17 +2108,29 @@ fn draw_transcript_edit_modal(
         chunks[1],
     );
 
-    let footer = vec![
-        edit.error
-            .as_deref()
-            .map(|e| Line::from(Span::styled(e, Style::default().fg(Color::Rgb(248, 113, 113)))))
-            .unwrap_or_else(|| Line::from("")),
-        Line::from(Span::styled(
-            "[Ctrl+S] 저장   [Tab] 제목/본문 전환   [Esc] 취소",
-            Style::default().fg(Color::Gray),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(footer), chunks[2]);
+    let err_line = edit
+        .error
+        .as_deref()
+        .map(|e| Line::from(Span::styled(e, Style::default().fg(Color::Rgb(248, 113, 113)))))
+        .unwrap_or_else(|| Line::from(""));
+    frame.render_widget(
+        Paragraph::new(err_line),
+        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+    );
+    let foot_row = Rect::new(chunks[2].x, chunks[2].y + 1, chunks[2].width, 1);
+    render_chip_row(
+        frame,
+        foot_row,
+        &[
+            Chip::new("[Ctrl+S] 저장", ModalClick::ConfirmPrimary),
+            Chip::subtle("[Esc] 취소", ModalClick::CloseModal),
+        ],
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
+    );
 
     if edit.focus_title {
         frame.set_cursor_position(Position::new(chunks[0].x + 6 + title_col, chunks[0].y));
@@ -1328,11 +2141,15 @@ fn draw_transcript_edit_modal(
 
 fn draw_speaker_modal(
     frame: &mut Frame,
+    app: &mut AppState,
     accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
     spk: &SpeakerModalState,
     area: Rect,
 ) {
     let popup = centered_rect(64, 70, 65, 22, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1355,7 +2172,14 @@ fn draw_speaker_modal(
         .iter()
         .enumerate()
         .map(|(idx, (id, name))| {
+            let row_rect = Rect::new(chunks[0].x, chunks[0].y + idx as u16, chunks[0].width, 1);
+            if row_rect.y < chunks[0].y + chunks[0].height {
+                app.regions
+                    .modal_hits
+                    .push((row_rect, ModalClick::SpeakerRow(idx)));
+            }
             let selected = idx == spk.selected_idx && !spk.adding;
+            let hovered = !selected && point_in_rect(row_rect, hover);
             if let Some((rid, rename_input)) = &spk.renaming {
                 if *rid == *id {
                     let (vis, _) = rename_input.visible_slice(chunks[0].width.saturating_sub(12).max(1));
@@ -1369,8 +2193,10 @@ fn draw_speaker_modal(
             let style = if selected {
                 Style::default()
                     .bg(accent)
-                    .fg(Color::White)
+                    .fg(active_fg)
                     .add_modifier(Modifier::BOLD)
+            } else if hovered {
+                Style::default().bg(Color::Rgb(34, 37, 46))
             } else {
                 Style::default()
             };
@@ -1382,6 +2208,13 @@ fn draw_speaker_modal(
         })
         .collect();
 
+    let add_y = chunks[0].y + spk.speakers.len() as u16;
+    if add_y < chunks[0].y + chunks[0].height {
+        app.regions.modal_hits.push((
+            Rect::new(chunks[0].x, add_y, chunks[0].width, 1),
+            ModalClick::SpeakerAddNew,
+        ));
+    }
     if spk.adding {
         let (vis, _) = spk.add_input.visible_slice(chunks[0].width.saturating_sub(14).max(1));
         rows.push(ListItem::new(Line::from(vec![
@@ -1390,12 +2223,16 @@ fn draw_speaker_modal(
         ])));
     } else {
         let add_selected = spk.selected_idx >= spk.speakers.len();
+        let add_hovered = !add_selected
+            && point_in_rect(Rect::new(chunks[0].x, add_y, chunks[0].width, 1), hover);
         rows.push(
             ListItem::new(" + 직접 추가").style(if add_selected {
                 Style::default()
                     .bg(accent)
-                    .fg(Color::White)
+                    .fg(active_fg)
                     .add_modifier(Modifier::BOLD)
+            } else if add_hovered {
+                Style::default().bg(Color::Rgb(34, 37, 46)).fg(Color::White)
             } else {
                 Style::default().fg(Color::Gray)
             }),
@@ -1403,26 +2240,47 @@ fn draw_speaker_modal(
     }
     frame.render_widget(List::new(rows), chunks[0]);
 
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(usize::from(chunks[1].width)),
+            Style::default().fg(Color::DarkGray),
+        ))),
+        Rect::new(chunks[1].x, chunks[1].y, chunks[1].width, 1),
+    );
     let scopes = ["이 구간만", "이 구간부터", "전체 구간"];
-    let mut scope_spans = vec![Span::styled("적용 범위: ", Style::default().fg(Color::Gray))];
+    let scope_row_y = chunks[1].y + 1;
+    let prefix = "적용 범위: ";
+    let mut sx = chunks[1].x;
+    let mut scope_spans = vec![Span::styled(prefix, Style::default().fg(Color::Gray))];
+    sx += UnicodeWidthStr::width(prefix) as u16;
     for (idx, label) in scopes.iter().enumerate() {
         let mark = if idx == spk.scope_idx { "◉" } else { "○" };
-        let style = if idx == spk.scope_idx {
-            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        let token = format!("[{mark} {label}]");
+        let w = UnicodeWidthStr::width(token.as_str()) as u16;
+        let rect = Rect::new(sx, scope_row_y, w, 1);
+        let hovered = point_in_rect(rect, hover);
+        if idx == spk.scope_idx {
+            scope_spans.push(Span::styled(
+                token,
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ));
+        } else if hovered {
+            scope_spans.push(Span::styled(
+                token,
+                Style::default().bg(accent).fg(active_fg).add_modifier(Modifier::BOLD),
+            ));
         } else {
-            Style::default().fg(Color::Gray)
-        };
-        scope_spans.push(Span::styled(format!("[{mark} {label}] "), style));
+            scope_spans.push(Span::styled(token, Style::default().fg(Color::Gray)));
+        }
+        scope_spans.push(Span::raw(" "));
+        app.regions
+            .modal_hits
+            .push((rect, ModalClick::SpeakerScope(idx)));
+        sx += w + 1;
     }
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                "─".repeat(usize::from(chunks[1].width)),
-                Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(scope_spans),
-        ]),
-        chunks[1],
+        Paragraph::new(Line::from(scope_spans)),
+        Rect::new(chunks[1].x, scope_row_y, chunks[1].width, 1),
     );
 
     let err_line = spk
@@ -1431,14 +2289,30 @@ fn draw_speaker_modal(
         .map(|e| Line::from(Span::styled(e, Style::default().fg(Color::Rgb(248, 113, 113)))))
         .unwrap_or_else(|| Line::from(""));
     frame.render_widget(
-        Paragraph::new(vec![
-            err_line,
-            Line::from(Span::styled(
-                "[Enter] 적용  [r] 이름 수정  [a] 직접 추가  [1/2/3/Tab] 범위  [Esc] 닫기",
-                Style::default().fg(Color::Gray),
-            )),
-        ]),
-        chunks[2],
+        Paragraph::new(err_line),
+        Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1),
+    );
+    let foot_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .split(Rect::new(chunks[2].x, chunks[2].y + 1, chunks[2].width, 1));
+    frame.render_widget(
+        Paragraph::new(truncate_display(
+            "클릭/Enter: 적용  [r] 이름 수정  [a] 직접 추가  [1/2/3/Tab] 범위",
+            usize::from(foot_cols[0].width),
+        ))
+        .style(Style::default().fg(Color::Gray)),
+        foot_cols[0],
+    );
+    render_chip_row(
+        frame,
+        foot_cols[1],
+        &[Chip::subtle("[Esc] 닫기", ModalClick::CloseModal)],
+        true,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
     );
 
     if let Some((rid, rename_input)) = &spk.renaming {
@@ -1460,17 +2334,20 @@ fn draw_speaker_modal(
 
 fn draw_settings_modal(
     frame: &mut Frame,
-    app: &AppState,
+    app: &mut AppState,
     accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
     settings: &SettingsState,
     area: Rect,
 ) {
-    let popup = centered_rect(86, 104, 88, 35, area);
+    let popup = centered_rect(88, 108, 90, 36, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent))
-        .title(" 설정 (Tab: 섹션 이동 · Esc: 닫기) ");
+        .title(" 설정 (클릭 또는 Tab: 섹션 이동 · Esc: 닫기) ");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1479,11 +2356,24 @@ fn draw_settings_modal(
         .constraints([
             Constraint::Length(3),
             Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(9),
-            Constraint::Length(2),
+            Constraint::Min(6),
+            Constraint::Length(10),
+            Constraint::Length(1),
         ])
         .split(inner);
+
+    app.regions
+        .modal_hits
+        .push((chunks[0], ModalClick::SettingsSection(SettingsSection::Accent)));
+    app.regions
+        .modal_hits
+        .push((chunks[1], ModalClick::SettingsSection(SettingsSection::Language)));
+    app.regions
+        .modal_hits
+        .push((chunks[2], ModalClick::SettingsSection(SettingsSection::Prompt)));
+    app.regions
+        .modal_hits
+        .push((chunks[3], ModalClick::SettingsSection(SettingsSection::Models)));
 
     // Section 1: Accent palette
     let accent_border = if settings.section == SettingsSection::Accent {
@@ -1494,8 +2384,11 @@ fn draw_settings_modal(
     let accent_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent_border))
-        .title(" 1. 테마 색상 (←/→ 선택) ");
+        .title(" 1. 테마 색상 (클릭 / ←/→ 선택) ");
+    let accent_inner = accent_block.inner(chunks[0]);
+    frame.render_widget(accent_block, chunks[0]);
     let mut swatches = Vec::new();
+    let mut sx = accent_inner.x;
     for (idx, color) in AccentColor::ALL.iter().enumerate() {
         let rgb = accent_rgb(*color);
         let chosen = idx == settings.accent_idx;
@@ -1504,19 +2397,29 @@ fn draw_settings_modal(
         } else {
             format!("  {}  ", color.label())
         };
-        swatches.push(Span::styled(
-            label,
-            if chosen {
-                Style::default()
-                    .bg(rgb)
-                    .fg(contrast_fg(*color))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(rgb)
-            },
-        ));
+        let w = UnicodeWidthStr::width(label.as_str()) as u16;
+        let rect = Rect::new(sx, accent_inner.y, w, 1);
+        let hovered = point_in_rect(rect, hover);
+        let style = if chosen {
+            Style::default()
+                .bg(rgb)
+                .fg(contrast_fg(*color))
+                .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            Style::default()
+                .bg(Color::Rgb(42, 46, 56))
+                .fg(rgb)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(rgb)
+        };
+        swatches.push(Span::styled(label, style));
+        app.regions
+            .modal_hits
+            .push((rect, ModalClick::SettingsAccent(idx)));
+        sx += w;
     }
-    frame.render_widget(Paragraph::new(Line::from(swatches)).block(accent_block), chunks[0]);
+    frame.render_widget(Paragraph::new(Line::from(swatches)), accent_inner);
 
     // Section 2: Transcription language
     let lang_border = if settings.section == SettingsSection::Language {
@@ -1527,11 +2430,14 @@ fn draw_settings_modal(
     let lang_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(lang_border))
-        .title(" 2. 전사 언어 (←/→ 선택 · 기타 코드는 config.toml의 language에 입력) ");
+        .title(" 2. 전사 언어 (클릭 / ←/→ 선택 · 기타 코드는 config.toml의 language에 입력) ");
+    let lang_inner = lang_block.inner(chunks[1]);
+    frame.render_widget(lang_block, chunks[1]);
     let mut lang_spans = Vec::new();
+    let mut lx = lang_inner.x;
     let current_lang = app.overview.language.as_str();
     let mut matched_preset = false;
-    for &(code, label) in SUPPORTED_LANGUAGE_PRESETS {
+    for (idx, &(code, label)) in SUPPORTED_LANGUAGE_PRESETS.iter().enumerate() {
         let chosen = code == current_lang;
         if chosen {
             matched_preset = true;
@@ -1541,28 +2447,38 @@ fn draw_settings_modal(
         } else {
             format!("  {label} ({code})  ")
         };
-        lang_spans.push(Span::styled(
-            text,
-            if chosen {
-                Style::default()
-                    .bg(accent)
-                    .fg(contrast_fg(app.overview.accent))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray)
-            },
-        ));
+        let w = UnicodeWidthStr::width(text.as_str()) as u16;
+        let rect = Rect::new(lx, lang_inner.y, w, 1);
+        let hovered = point_in_rect(rect, hover);
+        let style = if chosen {
+            Style::default()
+                .bg(accent)
+                .fg(active_fg)
+                .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            Style::default()
+                .bg(Color::Rgb(42, 46, 56))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        lang_spans.push(Span::styled(text, style));
+        app.regions
+            .modal_hits
+            .push((rect, ModalClick::SettingsLanguage(idx)));
+        lx += w;
     }
     if !matched_preset {
         lang_spans.push(Span::styled(
             format!(" [✓ 사용자 지정 ({current_lang})] "),
             Style::default()
                 .bg(accent)
-                .fg(contrast_fg(app.overview.accent))
+                .fg(active_fg)
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(lang_spans)).block(lang_block), chunks[1]);
+    frame.render_widget(Paragraph::new(Line::from(lang_spans)), lang_inner);
 
     // Section 3: Summary prompt
     let prompt_border = if settings.section == SettingsSection::Prompt {
@@ -1573,19 +2489,36 @@ fn draw_settings_modal(
     let prompt_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(prompt_border))
-        .title(" 3. 요약 프롬프트 (Ctrl+S 저장 · Ctrl+D 기본값 복원) ");
+        .title(" 3. 요약 프롬프트 ");
     let prompt_inner = prompt_block.inner(chunks[2]);
     frame.render_widget(prompt_block, chunks[2]);
+    let prompt_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(1)])
+        .split(prompt_inner);
 
     let mut prompt_editor = settings.prompt_editor.clone();
     let (p_lines, px, py) =
-        prompt_editor.render_lines_and_cursor(prompt_inner.width, prompt_inner.height);
+        prompt_editor.render_lines_and_cursor(prompt_rows[0].width, prompt_rows[0].height);
     frame.render_widget(
         Paragraph::new(Text::from(p_lines.into_iter().map(Line::from).collect::<Vec<_>>())),
-        prompt_inner,
+        prompt_rows[0],
+    );
+    render_chip_row(
+        frame,
+        prompt_rows[1],
+        &[
+            Chip::new("[Ctrl+S] 저장", ModalClick::SettingsSavePrompt),
+            Chip::subtle("[Ctrl+D] 기본값 복원", ModalClick::SettingsResetPrompt),
+        ],
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
     );
     if settings.section == SettingsSection::Prompt {
-        frame.set_cursor_position(Position::new(prompt_inner.x + px, prompt_inner.y + py));
+        frame.set_cursor_position(Position::new(prompt_rows[0].x + px, prompt_rows[0].y + py));
     }
 
     // Section 4: Config, Engines & Models
@@ -1597,7 +2530,14 @@ fn draw_settings_modal(
     let models_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(models_border))
-        .title(" 4. 설정 · 엔진 · 모델 ([w] Whisper .bin · [g] seg .onnx · [b] emb .onnx · [d] 자동다운로드) ");
+        .title(" 4. 설정 · 엔진 · 모델 ");
+    let models_inner = models_block.inner(chunks[3]);
+    frame.render_widget(models_block, chunks[3]);
+    let model_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(models_inner);
+
     let mut model_lines = Vec::new();
     if let Some(doc) = &settings.doctor {
         model_lines.push(Line::from(format!(
@@ -1628,13 +2568,39 @@ fn draw_settings_modal(
         }
     }
     frame.render_widget(
-        Paragraph::new(model_lines)
-            .block(models_block)
-            .wrap(Wrap { trim: false }),
-        chunks[3],
+        Paragraph::new(model_lines).wrap(Wrap { trim: false }),
+        model_rows[0],
+    );
+    render_chip_row(
+        frame,
+        model_rows[1],
+        &[
+            Chip::new(
+                "[w] Whisper .bin",
+                ModalClick::SettingsPickModel(ModelSlot::Whisper),
+            ),
+            Chip::new(
+                "[g] seg .onnx",
+                ModalClick::SettingsPickModel(ModelSlot::Segmentation),
+            ),
+            Chip::new(
+                "[b] emb .onnx",
+                ModalClick::SettingsPickModel(ModelSlot::Embedding),
+            ),
+            Chip::new("[d] 자동 다운로드", ModalClick::SettingsRunSetup),
+        ],
+        false,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
     );
 
     // Feedback row
+    let fb_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(12)])
+        .split(chunks[4]);
     let status_line = if let Some(err) = &settings.error {
         Line::from(Span::styled(
             format!("⚠ {err}"),
@@ -1648,22 +2614,36 @@ fn draw_settings_modal(
     } else {
         Line::from(Span::styled(
             format!(
-                "Tab: 섹션 이동  │  설정 파일: {}  │  Esc: 닫기",
+                "Tab: 섹션 이동  │  설정 파일: {}",
                 app.overview.config_path.display()
             ),
             Style::default().fg(Color::Gray),
         ))
     };
-    frame.render_widget(Paragraph::new(status_line), chunks[4]);
+    frame.render_widget(Paragraph::new(status_line), fb_cols[0]);
+    render_chip_row(
+        frame,
+        fb_cols[1],
+        &[Chip::subtle("[Esc] 닫기", ModalClick::CloseModal)],
+        true,
+        hover,
+        accent,
+        active_fg,
+        &mut app.regions.modal_hits,
+    );
 }
 
 fn draw_setup_progress_modal(
     frame: &mut Frame,
+    app: &mut AppState,
     accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
     progress: &SetupProgressState,
     area: Rect,
 ) {
     let popup = centered_rect(76, 84, 55, 18, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let title = if progress.running {
         " 엔진 · 모델 자동 설치 중... "
@@ -1691,31 +2671,57 @@ fn draw_setup_progress_modal(
             format!("오류: {err}"),
             Style::default().fg(Color::Rgb(248, 113, 113)),
         )));
-        lines.push(Line::from("Enter 또는 Esc를 눌러 닫으세요."));
     }
-    let scroll = lines.len().saturating_sub(usize::from(inner.height));
+    let body_area = if !progress.running && inner.height >= 3 {
+        let foot = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        render_chip_row(
+            frame,
+            foot,
+            &[Chip::new("[Enter / Esc] 닫기", ModalClick::CloseModal)],
+            true,
+            hover,
+            accent,
+            active_fg,
+            &mut app.regions.modal_hits,
+        );
+        Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
+    } else {
+        inner
+    };
+    let scroll = lines.len().saturating_sub(usize::from(body_area.height));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll as u16, 0)),
-        inner,
+        body_area,
     );
 }
 
-fn draw_help_modal(frame: &mut Frame, accent: Color, area: Rect) {
-    let popup = centered_rect(76, 84, 76, 26, area);
+fn draw_help_modal(
+    frame: &mut Frame,
+    app: &mut AppState,
+    accent: Color,
+    active_fg: Color,
+    hover: Option<(u16, u16)>,
+    area: Rect,
+) {
+    let popup = centered_rect(78, 88, 84, 30, area);
+    app.regions.modal_rect = popup;
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent))
-        .title(" Sotes TUI 단축키 안내 (Esc / Enter 닫기) ");
+        .title(" Sotes TUI 단축키 · 마우스 안내 ");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let body_h = inner.height.saturating_sub(1).max(1);
     let lines = vec![
-        Line::from(Span::styled("탐색 및 창 전환", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("탐색 · 패널 크기 · 마우스", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
         Line::from("  Tab / h / l       회의 목록 <-> 전사문 상세 이동"),
-        Line::from("  j / k / ↑ / ↓     항목/발언 위아래 이동 (마우스 클릭·휠 지원)"),
+        Line::from("  j / k / ↑ / ↓     항목/발언 위아래 이동 (클릭 · 휠 스크롤 지원)"),
+        Line::from("  드래그 / [ / ]    경계선 드래그 또는 [ / ] 로 목록 폭 조절 (= 초기화 · \\ 접기)"),
+        Line::from("  우클릭 / x        회의·발언 컨텍스트 메뉴 열기 (상단·헤더·재생바 클릭 지원)"),
         Line::from("  /                 회의 제목 검색"),
         Line::from("  g / G / Ctrl+u/d  전사문 맨 위 / 맨 아래 / 반 페이지 스크롤"),
         Line::from(""),
@@ -1725,7 +2731,7 @@ fn draw_help_modal(frame: &mut Frame, accent: Color, area: Rect) {
         Line::from("  d / R / P / a     회의 삭제 / 전사 재시도·시작 / 참여자 재분석"),
         Line::from(""),
         Line::from(Span::styled("재생 · 편집 · 복사", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
-        Line::from("  Enter / Space     선택 발언 위치 재생 / 재생·일시정지"),
+        Line::from("  Enter / Space     선택 발언 위치 재생 / 재생·일시정지 (하단 재생바 드래그 탐색)"),
         Line::from("  , / . 또는 ← / →  10초 뒤로 / 10초 앞으로"),
         Line::from("  p / e / t / n     참여자 변경·이름수정 / 전사문 편집 / 제목 수정 / 메모"),
         Line::from("  c / y / Y         전사문 복사 / 요약용 복사 / 녹음 파일 복사"),
@@ -1733,7 +2739,22 @@ fn draw_help_modal(frame: &mut Frame, accent: Color, area: Rect) {
         Line::from(Span::styled("설정 및 설치", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
         Line::from("  S / m / D / q     설정(테마·언어·경로) / 모델 파일 지정 / 자동 다운로드 / 종료"),
     ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Rect::new(inner.x, inner.y, inner.width, body_h),
+    );
+    if inner.height >= 2 {
+        render_chip_row(
+            frame,
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            &[Chip::new("[Esc / Enter] 닫기", ModalClick::CloseModal)],
+            true,
+            hover,
+            accent,
+            active_fg,
+            &mut app.regions.modal_hits,
+        );
+    }
 }
 
 fn centered_rect(percent_x: u16, max_w: u16, percent_y: u16, max_h: u16, area: Rect) -> Rect {
@@ -1796,15 +2817,31 @@ fn wrap_display_text(text: &str, max_cols: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::{
+        app::{Modal, ModalClick, UiAction},
         config::RuntimeConfig,
         store::{Segment, SpeakerLabels},
         workspace::Workspace,
     };
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::{backend::TestBackend, Terminal};
     use std::collections::BTreeMap;
 
-    #[test]
-    fn renders_korean_meetings_and_modals_without_panics() -> crate::Result<()> {
+    fn mouse(kind: MouseEventKind, col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn sample_app() -> crate::Result<(tempfile::TempDir, AppState)> {
         let temp = tempfile::tempdir()?;
         let cfg = RuntimeConfig::for_test(temp.path().to_path_buf());
         let workspace = Workspace::open(cfg)?;
@@ -1837,7 +2874,13 @@ mod tests {
             },
         )?;
 
-        let mut app = AppState::new(workspace)?;
+        let app = AppState::new(workspace)?;
+        Ok((temp, app))
+    }
+
+    #[test]
+    fn renders_korean_meetings_and_modals_without_panics() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
         for (w, h) in [(80, 24), (130, 40)] {
             let backend = TestBackend::new(w, h);
             let mut terminal = Terminal::new(backend)?;
@@ -1847,20 +2890,209 @@ mod tests {
             terminal.draw(|frame| draw(frame, &mut app))?;
 
             app.modal = None;
-            app.handle_event(crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char('p'),
-                crossterm::event::KeyModifiers::NONE,
-            )));
+            app.handle_event(key(KeyCode::Char('p')));
             terminal.draw(|frame| draw(frame, &mut app))?;
 
             app.modal = None;
-            app.handle_event(crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char('S'),
-                crossterm::event::KeyModifiers::SHIFT,
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
             )));
             terminal.draw(|frame| draw(frame, &mut app))?;
             app.modal = None;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mouse_click_on_action_buttons_and_settings_works() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+
+        let note_btn = app
+            .regions
+            .buttons
+            .iter()
+            .find(|(_, act)| *act == UiAction::OpenNote)
+            .map(|(r, _)| *r)
+            .expect("OpenNote button rendered");
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            note_btn.x,
+            note_btn.y,
+        ));
+        assert!(matches!(app.modal, Some(Modal::MeetingNote(_))));
+
+        app.modal = None;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+
+        let settings_btn = app
+            .regions
+            .buttons
+            .iter()
+            .find(|(_, act)| *act == UiAction::OpenSettings)
+            .map(|(r, _)| *r)
+            .expect("OpenSettings button rendered");
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            settings_btn.x,
+            settings_btn.y,
+        ));
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let en_btn = app
+            .regions
+            .modal_hits
+            .iter()
+            .find(|(_, hit)| *hit == ModalClick::SettingsLanguage(2))
+            .map(|(r, _)| *r)
+            .expect("SettingsLanguage(2) hit rendered");
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            en_btn.x,
+            en_btn.y,
+        ));
+        assert_eq!(app.overview.language, "en");
+
+        let modal_rect = app.regions.modal_rect;
+        let out_col = if modal_rect.x > 0 { 0 } else { 129 };
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), out_col, 0));
+        assert!(app.modal.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dragging_divider_and_keyboard_shortcuts_resize_and_toggle_sidebar() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+
+        let div = app.regions.divider;
+        assert!(div.width > 0);
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            div.x + 1,
+            div.y + 1,
+        ));
+        assert!(app.dragging_divider);
+        app.handle_event(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            50,
+            div.y + 1,
+        ));
+        app.handle_event(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            50,
+            div.y + 1,
+        ));
+        assert_eq!(app.sidebar_width, Some(50));
+        assert!(!app.dragging_divider);
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let div2 = app.regions.divider;
+        let click_x = div2.x + div2.width / 2;
+        let click_y = div2.y + 1;
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            click_x,
+            click_y,
+        ));
+        app.handle_event(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            click_x,
+            click_y,
+        ));
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            click_x,
+            click_y,
+        ));
+        app.handle_event(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            click_x,
+            click_y,
+        ));
+        assert!(app.sidebar_width.is_none());
+
+        let base = app.resolved_sidebar_width(130);
+        app.handle_event(key(KeyCode::Char(']')));
+        let widened = app.sidebar_width.expect("width set after ]");
+        assert!(widened > base);
+
+        app.handle_event(key(KeyCode::Char('[')));
+        let shrunk = app.sidebar_width.expect("width set after [");
+        assert!(shrunk < widened);
+
+        app.handle_event(key(KeyCode::Char('=')));
+        assert!(app.sidebar_width.is_none());
+
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(app.sidebar_collapsed);
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert_eq!(app.regions.sidebar_area.width, 0);
+
+        app.handle_event(key(KeyCode::Char('\\')));
+        assert!(!app.sidebar_collapsed);
+        Ok(())
+    }
+
+    #[test]
+    fn right_click_opens_context_menu_and_executes_selected_item() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        let backend = TestBackend::new(130, 40);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+
+        let row_y = app
+            .regions
+            .meeting_rows
+            .first()
+            .map(|(y, _)| *y)
+            .expect("first meeting row rendered");
+        let row_x = app.regions.sidebar_area.x + 2;
+
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Right), row_x, row_y));
+        assert!(app.context_menu.is_some());
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let (popup, edit_y) = {
+            let menu = app.context_menu.as_ref().expect("context menu open");
+            let idx = menu
+                .items
+                .iter()
+                .position(|item| item.action == UiAction::EditTitle)
+                .expect("EditTitle in meeting context menu");
+            let y = menu
+                .item_rows
+                .iter()
+                .find(|&&(_, i)| i == idx)
+                .map(|&(y, _)| y)
+                .expect("EditTitle row rendered");
+            (menu.popup_rect, y)
+        };
+
+        app.handle_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            popup.x + 2,
+            edit_y,
+        ));
+        assert!(app.context_menu.is_none());
+        assert!(matches!(app.modal, Some(Modal::EditTitle { .. })));
+
+        app.modal = None;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Right), row_x, row_y));
+        assert!(app.context_menu.is_some());
+        terminal.draw(|frame| draw(frame, &mut app))?;
+
+        let popup2 = app.context_menu.as_ref().unwrap().popup_rect;
+        let out_col = if popup2.x + popup2.width < 129 { 129 } else { 0 };
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), out_col, 39));
+        assert!(app.context_menu.is_none());
         Ok(())
     }
 }

@@ -246,12 +246,92 @@ pub enum Modal {
     SetupProgress(SetupProgressState),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiAction {
+    OpenHelp,
+    OpenSettings,
+    OpenImport,
+    StartSetup,
+    PickWhisperModel,
+    ToggleRecording,
+    StartSearch,
+    CopyTranscript,
+    CopySummary,
+    CopyAudio,
+    OpenNote,
+    EditTranscript,
+    EditTitle,
+    OpenSpeaker,
+    RetrySpeakers,
+    RetryOrStart,
+    DeleteMeeting,
+    PlaySelectedTurn,
+    TogglePlayback,
+    SeekBack,
+    SeekForward,
+    ToggleSidebar,
+    ResetSidebarWidth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalClick {
+    CloseModal,
+    ConfirmPrimary,
+    NoteTogglePin,
+    SettingsAccent(usize),
+    SettingsLanguage(usize),
+    SettingsSection(SettingsSection),
+    SettingsSavePrompt,
+    SettingsResetPrompt,
+    SettingsPickModel(ModelSlot),
+    SettingsRunSetup,
+    BrowserFocusInput,
+    BrowserRow(usize),
+    SpeakerRow(usize),
+    SpeakerScope(usize),
+    SpeakerAddNew,
+    ConfirmDeleteYes,
+    ConfirmQuitSave,
+    ConfirmQuitDiscard,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuItem {
+    pub label: &'static str,
+    pub shortcut: Option<&'static str>,
+    pub action: UiAction,
+    pub destructive: bool,
+    pub separator_before: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenu {
+    pub anchor_col: u16,
+    pub anchor_row: u16,
+    pub title: String,
+    pub items: Vec<ContextMenuItem>,
+    pub selected: usize,
+    pub popup_rect: Rect,
+    pub item_rows: Vec<(u16, usize)>,
+}
+
 #[derive(Default, Clone)]
 pub struct LayoutRegions {
+    pub main_area: Rect,
+    pub sidebar_area: Rect,
     pub sidebar_list: Rect,
+    pub search_box: Rect,
+    pub divider: Rect,
+    pub detail_area: Rect,
     pub detail_body: Rect,
+    pub pinned_note_area: Rect,
+    pub player_seekbar: Rect,
+    pub player_total_secs: f64,
     pub meeting_rows: Vec<(u16, String)>,
     pub turn_rows: Vec<(u16, u16, usize, f64)>,
+    pub buttons: Vec<(Rect, UiAction)>,
+    pub modal_rect: Rect,
+    pub modal_hits: Vec<(Rect, ModalClick)>,
 }
 
 pub enum SetupEvent {
@@ -269,6 +349,13 @@ pub struct AppState {
     pub search_query: LineInput,
     pub searching: bool,
     pub sidebar_scroll: usize,
+    pub sidebar_width: Option<u16>,
+    pub sidebar_collapsed: bool,
+    pub dragging_divider: bool,
+    pub dragging_seekbar: bool,
+    pub hover_pos: Option<(u16, u16)>,
+    pub last_click: Option<(Instant, u16, u16)>,
+    pub context_menu: Option<ContextMenu>,
     pub selected_turn_idx: usize,
     pub detail_scroll: usize,
     pub pinned_note: bool,
@@ -282,6 +369,9 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub const MIN_SIDEBAR_WIDTH: u16 = 22;
+    pub const MIN_DETAIL_WIDTH: u16 = 28;
+
     pub fn new(workspace: Arc<Workspace>) -> Result<Self> {
         let player = AudioPlayer::new(Arc::clone(&workspace.config));
         let overview = workspace.overview()?;
@@ -298,6 +388,13 @@ impl AppState {
             search_query: LineInput::default(),
             searching: false,
             sidebar_scroll: 0,
+            sidebar_width: None,
+            sidebar_collapsed: false,
+            dragging_divider: false,
+            dragging_seekbar: false,
+            hover_pos: None,
+            last_click: None,
+            context_menu: None,
             selected_turn_idx: 0,
             detail_scroll: 0,
             pinned_note: false,
@@ -309,6 +406,40 @@ impl AppState {
             regions: LayoutRegions::default(),
             setup_rx: None,
         })
+    }
+
+    pub fn resolved_sidebar_width(&self, total_width: u16) -> u16 {
+        let max_w = total_width
+            .saturating_sub(Self::MIN_DETAIL_WIDTH + 1)
+            .max(Self::MIN_SIDEBAR_WIDTH);
+        let desired = self.sidebar_width.unwrap_or_else(|| {
+            if total_width >= 90 {
+                36
+            } else {
+                (total_width * 36 / 100).max(Self::MIN_SIDEBAR_WIDTH)
+            }
+        });
+        desired.clamp(Self::MIN_SIDEBAR_WIDTH, max_w)
+    }
+
+    pub fn resize_sidebar_by(&mut self, delta: i16) {
+        self.sidebar_collapsed = false;
+        let total = self.regions.main_area.width.max(80);
+        let cur = self.resolved_sidebar_width(total) as i16;
+        let max_w = total
+            .saturating_sub(Self::MIN_DETAIL_WIDTH + 1)
+            .max(Self::MIN_SIDEBAR_WIDTH) as i16;
+        let next = (cur + delta).clamp(Self::MIN_SIDEBAR_WIDTH as i16, max_w) as u16;
+        self.sidebar_width = Some(next);
+    }
+
+    pub fn is_pointer_in(&self, rect: Rect) -> bool {
+        self.hover_pos
+            .is_some_and(|(col, row)| rect_contains(rect, col, row))
+    }
+
+    pub fn is_hovered(&self, rect: Rect) -> bool {
+        self.modal.is_none() && self.context_menu.is_none() && self.is_pointer_in(rect)
     }
 
     pub fn filtered_meetings(&self) -> Vec<&Meeting> {
@@ -455,13 +586,19 @@ impl AppState {
         dirty
     }
 
-    pub fn handle_event(&mut self, ev: Event) {
+    pub fn handle_event(&mut self, ev: Event) -> bool {
         match ev {
-            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.handle_key(key);
+                true
+            }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
-            Event::Paste(text) => self.handle_paste(&text),
-            Event::Resize(_, _) => {}
-            _ => {}
+            Event::Paste(text) => {
+                self.handle_paste(&text);
+                true
+            }
+            Event::Resize(_, _) => true,
+            _ => false,
         }
     }
 
@@ -511,15 +648,672 @@ impl AppState {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.modal.is_some() {
+    pub fn execute_action(&mut self, action: UiAction) {
+        self.context_menu = None;
+        match action {
+            UiAction::OpenHelp => self.modal = Some(Modal::Help),
+            UiAction::OpenSettings => self.open_settings(),
+            UiAction::OpenImport => {
+                let start = default_browse_dir();
+                self.modal = Some(Modal::ImportAudio(FileBrowserState::new(
+                    start,
+                    AUDIO_EXTENSIONS,
+                )));
+            }
+            UiAction::StartSetup => {
+                self.start_background_setup(SetupOptions::default());
+            }
+            UiAction::PickWhisperModel => {
+                self.modal = Some(self.open_pick_model_modal(ModelSlot::Whisper));
+            }
+            UiAction::ToggleRecording => self.toggle_recording_quick(),
+            UiAction::StartSearch => {
+                if self.sidebar_collapsed {
+                    self.sidebar_collapsed = false;
+                }
+                self.searching = true;
+                self.focus = Focus::Sidebar;
+            }
+            UiAction::CopyTranscript => self.copy_transcript(),
+            UiAction::CopySummary => self.copy_summary(),
+            UiAction::CopyAudio => self.copy_audio_file(),
+            UiAction::OpenNote => self.open_note_modal(),
+            UiAction::EditTranscript => self.open_transcript_edit_modal(),
+            UiAction::EditTitle => self.open_title_edit_modal(),
+            UiAction::OpenSpeaker => self.open_speaker_modal(),
+            UiAction::RetrySpeakers => self.retry_speakers(),
+            UiAction::RetryOrStart => self.retry_or_start_selected(),
+            UiAction::DeleteMeeting => self.open_delete_modal(),
+            UiAction::PlaySelectedTurn => self.play_selected_turn(),
+            UiAction::TogglePlayback => self.toggle_playback(),
+            UiAction::SeekBack => {
+                if self.overview.recording_status != "recording" {
+                    self.player.seek_relative(-10.0);
+                }
+            }
+            UiAction::SeekForward => {
+                if self.overview.recording_status != "recording" {
+                    self.player.seek_relative(10.0);
+                }
+            }
+            UiAction::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                if self.sidebar_collapsed {
+                    self.searching = false;
+                    self.focus = Focus::Detail;
+                }
+            }
+            UiAction::ResetSidebarWidth => {
+                self.sidebar_width = None;
+                self.sidebar_collapsed = false;
+                self.show_toast("목록 폭을 기본값으로 초기화했습니다.", false);
+            }
+        }
+    }
+
+    fn check_double_click(&mut self, col: u16, row: u16) -> bool {
+        let now = Instant::now();
+        if let Some((prev_at, prev_col, prev_row)) = self.last_click {
+            if now.duration_since(prev_at) <= Duration::from_millis(400)
+                && col.abs_diff(prev_col) <= 1
+                && row == prev_row
+            {
+                self.last_click = None;
+                return true;
+            }
+        }
+        self.last_click = Some((now, col, row));
+        false
+    }
+
+    fn seek_at_bar_column(&mut self, col: u16) {
+        let bar = self.regions.player_seekbar;
+        let total = self.regions.player_total_secs;
+        if bar.width == 0 || total <= 0.0 || self.overview.recording_status == "recording" {
             return;
         }
+        let rel = col.saturating_sub(bar.x).min(bar.width.saturating_sub(1));
+        let ratio = if bar.width <= 1 {
+            0.0
+        } else {
+            f64::from(rel) / f64::from(bar.width - 1)
+        };
+        let target = (ratio * total).clamp(0.0, total);
+        self.play_at_seconds(target);
+    }
+
+    fn button_at(&self, col: u16, row: u16) -> Option<(usize, UiAction)> {
+        self.regions
+            .buttons
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (rect, _))| rect_contains(*rect, col, row))
+            .map(|(idx, (_, action))| (idx, *action))
+    }
+
+    fn modal_hit_at(&self, col: u16, row: u16) -> Option<(usize, ModalClick)> {
+        self.regions
+            .modal_hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (rect, _))| rect_contains(*rect, col, row))
+            .map(|(idx, (_, click))| (idx, *click))
+    }
+
+    fn hover_target(&self, col: u16, row: u16) -> HoverTarget {
+        if self.modal.is_some() {
+            return match self.modal_hit_at(col, row) {
+                Some((idx, _)) => HoverTarget::ModalHit(idx),
+                None => HoverTarget::None,
+            };
+        }
+        if let Some(menu) = &self.context_menu {
+            if rect_contains(menu.popup_rect, col, row) {
+                if let Some(&(_, item_idx)) = menu.item_rows.iter().find(|(y, _)| *y == row) {
+                    return HoverTarget::ContextItem(item_idx);
+                }
+            }
+            return HoverTarget::None;
+        }
+        if !self.sidebar_collapsed && rect_contains(self.regions.divider, col, row) {
+            return HoverTarget::Divider;
+        }
+        if let Some((idx, _)) = self.button_at(col, row) {
+            return HoverTarget::Button(idx);
+        }
+        if rect_contains(self.regions.search_box, col, row) {
+            return HoverTarget::SearchBox;
+        }
+        if self.regions.player_total_secs > 0.0 && rect_contains(self.regions.player_seekbar, col, row) {
+            return HoverTarget::Seekbar;
+        }
+        if rect_contains(self.regions.pinned_note_area, col, row) {
+            return HoverTarget::PinnedNote;
+        }
+        if rect_contains(self.regions.sidebar_list, col, row) {
+            if self.regions.meeting_rows.iter().any(|(y, _)| *y == row) {
+                return HoverTarget::MeetingRow(usize::from(row));
+            }
+        }
+        if rect_contains(self.regions.detail_body, col, row) {
+            if let Some((_, _, turn_idx, _)) = self
+                .regions
+                .turn_rows
+                .iter()
+                .find(|(y0, y1, _, _)| row >= *y0 && row <= *y1)
+            {
+                return HoverTarget::TurnRow(*turn_idx);
+            }
+        }
+        HoverTarget::None
+    }
+
+    fn open_context_menu_for_focus(&mut self) {
+        if self.focus == Focus::Detail {
+            if let Some(meeting) = self.selected_meeting().cloned() {
+                let turns = self.current_turns(&meeting);
+                if !turns.is_empty() {
+                    let row = self
+                        .regions
+                        .turn_rows
+                        .iter()
+                        .find(|(_, _, idx, _)| *idx == self.selected_turn_idx)
+                        .map(|(y0, _, _, _)| *y0)
+                        .unwrap_or(self.regions.detail_body.y + 1);
+                    let col = self.regions.detail_body.x.saturating_add(4);
+                    self.open_turn_context_menu(col, row);
+                    return;
+                }
+            }
+        }
+        let col = self.regions.sidebar_list.x.saturating_add(4);
+        let row = self
+            .active_id
+            .as_deref()
+            .and_then(|id| {
+                self.regions
+                    .meeting_rows
+                    .iter()
+                    .find(|(_, mid)| mid == id)
+                    .map(|(y, _)| *y)
+            })
+            .unwrap_or(self.regions.sidebar_list.y.saturating_add(1));
+        if self.selected_meeting().is_some() {
+            self.open_meeting_context_menu(col, row);
+        } else {
+            self.open_sidebar_empty_context_menu(col, row);
+        }
+    }
+
+    fn open_meeting_context_menu(&mut self, col: u16, row: u16) {
+        let Some(meeting) = self.selected_meeting().cloned() else {
+            self.open_sidebar_empty_context_menu(col, row);
+            return;
+        };
+        let mut items = Vec::new();
+        if meeting.status == "recording" {
+            items.push(ContextMenuItem {
+                label: "녹음 종료 및 전사",
+                shortcut: Some("r"),
+                action: UiAction::ToggleRecording,
+                destructive: false,
+                separator_before: false,
+            });
+            items.push(ContextMenuItem {
+                label: "회의 메모",
+                shortcut: Some("n"),
+                action: UiAction::OpenNote,
+                destructive: false,
+                separator_before: false,
+            });
+        } else {
+            items.push(ContextMenuItem {
+                label: "재생 / 일시정지",
+                shortcut: Some("Space"),
+                action: UiAction::TogglePlayback,
+                destructive: false,
+                separator_before: false,
+            });
+            if meeting.status == "ready" && !meeting.segments.is_empty() {
+                items.push(ContextMenuItem {
+                    label: "전사문 복사",
+                    shortcut: Some("c"),
+                    action: UiAction::CopyTranscript,
+                    destructive: false,
+                    separator_before: false,
+                });
+                items.push(ContextMenuItem {
+                    label: "요약용 복사",
+                    shortcut: Some("y"),
+                    action: UiAction::CopySummary,
+                    destructive: false,
+                    separator_before: false,
+                });
+            }
+            items.push(ContextMenuItem {
+                label: "원본 오디오 복사",
+                shortcut: Some("Y"),
+                action: UiAction::CopyAudio,
+                destructive: false,
+                separator_before: false,
+            });
+            items.push(ContextMenuItem {
+                label: "회의 메모",
+                shortcut: Some("n"),
+                action: UiAction::OpenNote,
+                destructive: false,
+                separator_before: true,
+            });
+            if meeting.status == "ready" {
+                items.push(ContextMenuItem {
+                    label: "제목 수정",
+                    shortcut: Some("t"),
+                    action: UiAction::EditTitle,
+                    destructive: false,
+                    separator_before: false,
+                });
+            }
+            if matches!(meeting.status.as_str(), "waiting" | "failed") {
+                items.push(ContextMenuItem {
+                    label: "전사 시작 / 재시도",
+                    shortcut: Some("R"),
+                    action: UiAction::RetryOrStart,
+                    destructive: false,
+                    separator_before: false,
+                });
+            }
+            if meeting.status == "ready" && !meeting.segments.is_empty() {
+                items.push(ContextMenuItem {
+                    label: "참여자 다시 분리",
+                    shortcut: Some("a"),
+                    action: UiAction::RetrySpeakers,
+                    destructive: false,
+                    separator_before: false,
+                });
+            }
+        }
+        items.push(ContextMenuItem {
+            label: "회의 삭제",
+            shortcut: Some("d"),
+            action: UiAction::DeleteMeeting,
+            destructive: true,
+            separator_before: true,
+        });
+
+        self.context_menu = Some(ContextMenu {
+            anchor_col: col,
+            anchor_row: row,
+            title: meeting.title,
+            items,
+            selected: 0,
+            popup_rect: Rect::default(),
+            item_rows: Vec::new(),
+        });
+    }
+
+    fn open_turn_context_menu(&mut self, col: u16, row: u16) {
+        let Some(meeting) = self.selected_meeting().cloned() else {
+            return;
+        };
+        let mut items = vec![
+            ContextMenuItem {
+                label: "이 발언부터 재생",
+                shortcut: Some("Enter"),
+                action: UiAction::PlaySelectedTurn,
+                destructive: false,
+                separator_before: false,
+            },
+            ContextMenuItem {
+                label: "참여자 변경 / 이름수정",
+                shortcut: Some("p"),
+                action: UiAction::OpenSpeaker,
+                destructive: false,
+                separator_before: false,
+            },
+            ContextMenuItem {
+                label: "이 구간 전사문 편집",
+                shortcut: Some("e"),
+                action: UiAction::EditTranscript,
+                destructive: false,
+                separator_before: false,
+            },
+            ContextMenuItem {
+                label: "전체 전사문 복사",
+                shortcut: Some("c"),
+                action: UiAction::CopyTranscript,
+                destructive: false,
+                separator_before: true,
+            },
+            ContextMenuItem {
+                label: "요약용 복사",
+                shortcut: Some("y"),
+                action: UiAction::CopySummary,
+                destructive: false,
+                separator_before: false,
+            },
+            ContextMenuItem {
+                label: "회의 메모",
+                shortcut: Some("n"),
+                action: UiAction::OpenNote,
+                destructive: false,
+                separator_before: false,
+            },
+        ];
+        if meeting.diarization.status.as_deref() == Some("failed") {
+            items.push(ContextMenuItem {
+                label: "참여자 다시 분리",
+                shortcut: Some("a"),
+                action: UiAction::RetrySpeakers,
+                destructive: false,
+                separator_before: true,
+            });
+        }
+
+        self.context_menu = Some(ContextMenu {
+            anchor_col: col,
+            anchor_row: row,
+            title: "발언 메뉴".into(),
+            items,
+            selected: 0,
+            popup_rect: Rect::default(),
+            item_rows: Vec::new(),
+        });
+    }
+
+    fn open_sidebar_empty_context_menu(&mut self, col: u16, row: u16) {
+        self.context_menu = Some(ContextMenu {
+            anchor_col: col,
+            anchor_row: row,
+            title: "목록 작업".into(),
+            items: vec![
+                ContextMenuItem {
+                    label: "새 녹음 시작",
+                    shortcut: Some("r"),
+                    action: UiAction::ToggleRecording,
+                    destructive: false,
+                    separator_before: false,
+                },
+                ContextMenuItem {
+                    label: "오디오 파일 가져오기",
+                    shortcut: Some("i"),
+                    action: UiAction::OpenImport,
+                    destructive: false,
+                    separator_before: false,
+                },
+                ContextMenuItem {
+                    label: "목록 폭 초기화",
+                    shortcut: Some("="),
+                    action: UiAction::ResetSidebarWidth,
+                    destructive: false,
+                    separator_before: true,
+                },
+                ContextMenuItem {
+                    label: "설정 열기",
+                    shortcut: Some("S"),
+                    action: UiAction::OpenSettings,
+                    destructive: false,
+                    separator_before: false,
+                },
+            ],
+            selected: 0,
+            popup_rect: Rect::default(),
+            item_rows: Vec::new(),
+        });
+    }
+
+    fn handle_context_menu_key(&mut self, key: KeyEvent) {
+        let Some(mut menu) = self.context_menu.take() else {
+            return;
+        };
+        if menu.items.is_empty() {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Char('j') | KeyCode::Down => {
+                menu.selected = (menu.selected + 1) % menu.items.len();
+                self.context_menu = Some(menu);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                menu.selected = (menu.selected + menu.items.len() - 1) % menu.items.len();
+                self.context_menu = Some(menu);
+            }
+            KeyCode::Enter => {
+                let action = menu.items[menu.selected].action;
+                self.execute_action(action);
+            }
+            KeyCode::Char(ch) => {
+                let needle = ch.to_string();
+                if let Some(item) = menu
+                    .items
+                    .iter()
+                    .find(|item| item.shortcut == Some(needle.as_str()))
+                {
+                    let action = item.action;
+                    self.execute_action(action);
+                } else {
+                    self.context_menu = Some(menu);
+                }
+            }
+            _ => {
+                self.context_menu = Some(menu);
+            }
+        }
+    }
+
+    fn handle_context_menu_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let col = mouse.column;
+        let row = mouse.row;
         match mouse.kind {
+            MouseEventKind::Moved => {
+                if let Some(menu) = &mut self.context_menu {
+                    if rect_contains(menu.popup_rect, col, row) {
+                        if let Some(&(_, item_idx)) = menu.item_rows.iter().find(|(y, _)| *y == row)
+                        {
+                            if menu.selected != item_idx {
+                                menu.selected = item_idx;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
             MouseEventKind::Down(MouseButton::Left) => {
-                let col = mouse.column;
-                let row = mouse.row;
+                let inside = self
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|menu| rect_contains(menu.popup_rect, col, row));
+                if !inside {
+                    self.context_menu = None;
+                    return true;
+                }
+                let clicked_action = self.context_menu.as_ref().and_then(|menu| {
+                    menu.item_rows
+                        .iter()
+                        .find(|(y, _)| *y == row)
+                        .map(|&(_, idx)| menu.items[idx].action)
+                });
+                if let Some(action) = clicked_action {
+                    self.context_menu = None;
+                    self.execute_action(action);
+                    true
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                let inside = self
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|menu| rect_contains(menu.popup_rect, col, row));
+                if inside {
+                    return false;
+                }
+                self.context_menu = None;
+                self.handle_main_right_click(col, row);
+                true
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(menu) = &mut self.context_menu {
+                    if !menu.items.is_empty() {
+                        menu.selected = (menu.selected + menu.items.len() - 1) % menu.items.len();
+                        return true;
+                    }
+                }
+                false
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(menu) = &mut self.context_menu {
+                    if !menu.items.is_empty() {
+                        menu.selected = (menu.selected + 1) % menu.items.len();
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_main_right_click(&mut self, col: u16, row: u16) {
+        self.searching = false;
+        if rect_contains(self.regions.sidebar_list, col, row) {
+            self.focus = Focus::Sidebar;
+            if let Some((_, id)) = self
+                .regions
+                .meeting_rows
+                .iter()
+                .find(|(y, _)| *y == row)
+                .cloned()
+            {
+                self.select_meeting(id);
+                self.open_meeting_context_menu(col, row);
+            } else {
+                self.open_sidebar_empty_context_menu(col, row);
+            }
+        } else if rect_contains(self.regions.detail_body, col, row) {
+            self.focus = Focus::Detail;
+            if let Some((_, _, turn_idx, _)) = self
+                .regions
+                .turn_rows
+                .iter()
+                .find(|(y0, y1, _, _)| row >= *y0 && row <= *y1)
+                .copied()
+            {
+                self.selected_turn_idx = turn_idx;
+                self.open_turn_context_menu(col, row);
+            } else if self.selected_meeting().is_some() {
+                self.open_meeting_context_menu(col, row);
+            }
+        } else if rect_contains(self.regions.detail_area, col, row)
+            && self.selected_meeting().is_some()
+        {
+            self.focus = Focus::Detail;
+            self.open_meeting_context_menu(col, row);
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let col = mouse.column;
+        let row = mouse.row;
+
+        if self.modal.is_some() {
+            return self.handle_modal_mouse(mouse);
+        }
+        if self.context_menu.is_some() {
+            self.hover_pos = Some((col, row));
+            return self.handle_context_menu_mouse(mouse);
+        }
+
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                let prev = self
+                    .hover_pos
+                    .map_or(HoverTarget::None, |(c, r)| self.hover_target(c, r));
+                self.hover_pos = Some((col, row));
+                let next = self.hover_target(col, row);
+                prev != next
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.hover_pos = Some((col, row));
+                let was_dragging = self.dragging_divider || self.dragging_seekbar;
+                self.dragging_divider = false;
+                self.dragging_seekbar = false;
+                was_dragging
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let prev_col = self.hover_pos.map(|(c, _)| c);
+                self.hover_pos = Some((col, row));
+                if self.dragging_divider {
+                    let main_x = self.regions.main_area.x;
+                    let total = self.regions.main_area.width.max(80);
+                    let max_w = total
+                        .saturating_sub(Self::MIN_DETAIL_WIDTH + 1)
+                        .max(Self::MIN_SIDEBAR_WIDTH);
+                    let target_w = col.saturating_sub(main_x).clamp(Self::MIN_SIDEBAR_WIDTH, max_w);
+                    if self.sidebar_width != Some(target_w) || self.sidebar_collapsed {
+                        self.sidebar_width = Some(target_w);
+                        self.sidebar_collapsed = false;
+                        return true;
+                    }
+                    false
+                } else if self.dragging_seekbar {
+                    if prev_col != Some(col) {
+                        self.seek_at_bar_column(col);
+                        return true;
+                    }
+                    false
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.hover_pos = Some((col, row));
+                let is_double = self.check_double_click(col, row);
+
+                if !self.sidebar_collapsed && rect_contains(self.regions.divider, col, row) {
+                    if is_double {
+                        self.dragging_divider = false;
+                        self.execute_action(UiAction::ResetSidebarWidth);
+                    } else {
+                        self.dragging_divider = true;
+                    }
+                    return true;
+                }
+
+                if let Some((_, action)) = self.button_at(col, row) {
+                    if action != UiAction::StartSearch {
+                        self.searching = false;
+                    }
+                    self.execute_action(action);
+                    return true;
+                }
+
+                if rect_contains(self.regions.search_box, col, row) {
+                    self.execute_action(UiAction::StartSearch);
+                    return true;
+                }
+
+                if self.regions.player_total_secs > 0.0
+                    && rect_contains(self.regions.player_seekbar, col, row)
+                {
+                    self.searching = false;
+                    self.dragging_seekbar = true;
+                    self.seek_at_bar_column(col);
+                    return true;
+                }
+
+                if rect_contains(self.regions.pinned_note_area, col, row) {
+                    self.searching = false;
+                    self.open_note_modal();
+                    return true;
+                }
+
                 if rect_contains(self.regions.sidebar_list, col, row) {
+                    self.searching = false;
                     self.focus = Focus::Sidebar;
                     if let Some((_, id)) = self
                         .regions
@@ -529,8 +1323,15 @@ impl AppState {
                         .cloned()
                     {
                         self.select_meeting(id);
+                        if is_double {
+                            self.focus = Focus::Detail;
+                        }
                     }
-                } else if rect_contains(self.regions.detail_body, col, row) {
+                    return true;
+                }
+
+                if rect_contains(self.regions.detail_body, col, row) {
+                    self.searching = false;
                     self.focus = Focus::Detail;
                     if let Some((_, _, turn_idx, start_secs)) = self
                         .regions
@@ -541,27 +1342,55 @@ impl AppState {
                     {
                         let already_selected = self.selected_turn_idx == turn_idx;
                         self.selected_turn_idx = turn_idx;
-                        if already_selected {
+                        if already_selected || is_double {
                             self.play_at_seconds(start_secs);
                         }
                     }
+                    return true;
                 }
+
+                if rect_contains(self.regions.sidebar_area, col, row) {
+                    self.searching = false;
+                    self.focus = Focus::Sidebar;
+                    return true;
+                }
+                if rect_contains(self.regions.detail_area, col, row) {
+                    self.searching = false;
+                    self.focus = Focus::Detail;
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.hover_pos = Some((col, row));
+                self.handle_main_right_click(col, row);
+                true
             }
             MouseEventKind::ScrollUp => {
-                if rect_contains(self.regions.sidebar_list, mouse.column, mouse.row) {
+                self.hover_pos = Some((col, row));
+                if rect_contains(self.regions.sidebar_area, col, row) {
                     self.move_meeting_selection(-1);
-                } else if rect_contains(self.regions.detail_body, mouse.column, mouse.row) {
+                    true
+                } else if rect_contains(self.regions.detail_area, col, row) {
                     self.detail_scroll = self.detail_scroll.saturating_sub(3);
+                    true
+                } else {
+                    false
                 }
             }
             MouseEventKind::ScrollDown => {
-                if rect_contains(self.regions.sidebar_list, mouse.column, mouse.row) {
+                self.hover_pos = Some((col, row));
+                if rect_contains(self.regions.sidebar_area, col, row) {
                     self.move_meeting_selection(1);
-                } else if rect_contains(self.regions.detail_body, mouse.column, mouse.row) {
+                    true
+                } else if rect_contains(self.regions.detail_area, col, row) {
                     self.detail_scroll = self.detail_scroll.saturating_add(3);
+                    true
+                } else {
+                    false
                 }
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -573,6 +1402,11 @@ impl AppState {
 
         if self.modal.is_some() {
             self.handle_modal_key(key);
+            return;
+        }
+
+        if self.context_menu.is_some() {
+            self.handle_context_menu_key(key);
             return;
         }
 
@@ -598,63 +1432,45 @@ impl AppState {
 
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
-            KeyCode::Char('?') | KeyCode::F(1) => self.modal = Some(Modal::Help),
+            KeyCode::Char('?') | KeyCode::F(1) => self.execute_action(UiAction::OpenHelp),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::Sidebar => Focus::Detail,
                     Focus::Detail => Focus::Sidebar,
                 };
             }
-            KeyCode::Char('/') => {
-                self.searching = true;
-                self.focus = Focus::Sidebar;
-            }
-            KeyCode::Char('i') => {
-                let start = default_browse_dir();
-                self.modal = Some(Modal::ImportAudio(FileBrowserState::new(
-                    start,
-                    AUDIO_EXTENSIONS,
-                )));
-            }
-            KeyCode::Char('r') => self.toggle_recording_quick(),
+            KeyCode::Char('/') => self.execute_action(UiAction::StartSearch),
+            KeyCode::Char('i') => self.execute_action(UiAction::OpenImport),
+            KeyCode::Char('r') => self.execute_action(UiAction::ToggleRecording),
             KeyCode::Char('N') => {
                 if self.overview.recording_status == "idle" {
-                    self.modal = Some(Modal::NewRecordingTitle(LineInput::new(default_recording_title())));
+                    self.modal = Some(Modal::NewRecordingTitle(LineInput::new(
+                        default_recording_title(),
+                    )));
                 } else {
-                    self.toggle_recording_quick();
+                    self.execute_action(UiAction::ToggleRecording);
                 }
             }
-            KeyCode::Char('S') => self.open_settings(),
-            KeyCode::Char('m') => {
-                let start = self.default_model_browse_dir();
-                self.modal = Some(Modal::PickModel {
-                    slot: ModelSlot::Whisper,
-                    browser: FileBrowserState::new(start, ModelSlot::Whisper.extensions()),
-                });
-            }
-            KeyCode::Char('D') => {
-                self.start_background_setup(SetupOptions::default());
-            }
-            KeyCode::Char(' ') => self.toggle_playback(),
-            KeyCode::Char(',') | KeyCode::Left => {
-                if self.overview.recording_status != "recording" {
-                    self.player.seek_relative(-10.0);
-                }
-            }
-            KeyCode::Char('.') | KeyCode::Right => {
-                if self.overview.recording_status != "recording" {
-                    self.player.seek_relative(10.0);
-                }
-            }
-            KeyCode::Char('c') => self.copy_transcript(),
-            KeyCode::Char('y') => self.copy_summary(),
-            KeyCode::Char('Y') => self.copy_audio_file(),
-            KeyCode::Char('n') => self.open_note_modal(),
-            KeyCode::Char('t') => self.open_title_edit_modal(),
-            KeyCode::Char('e') => self.open_transcript_edit_modal(),
-            KeyCode::Char('p') => self.open_speaker_modal(),
-            KeyCode::Char('a') => self.retry_speakers(),
-            KeyCode::Char('R') | KeyCode::Char('P') => self.retry_or_start_selected(),
+            KeyCode::Char('S') => self.execute_action(UiAction::OpenSettings),
+            KeyCode::Char('m') => self.execute_action(UiAction::PickWhisperModel),
+            KeyCode::Char('D') => self.execute_action(UiAction::StartSetup),
+            KeyCode::Char('[') | KeyCode::Char('<') => self.resize_sidebar_by(-4),
+            KeyCode::Char(']') | KeyCode::Char('>') => self.resize_sidebar_by(4),
+            KeyCode::Char('=') => self.execute_action(UiAction::ResetSidebarWidth),
+            KeyCode::Char('\\') => self.execute_action(UiAction::ToggleSidebar),
+            KeyCode::Char('x') => self.open_context_menu_for_focus(),
+            KeyCode::Char(' ') => self.execute_action(UiAction::TogglePlayback),
+            KeyCode::Char(',') | KeyCode::Left => self.execute_action(UiAction::SeekBack),
+            KeyCode::Char('.') | KeyCode::Right => self.execute_action(UiAction::SeekForward),
+            KeyCode::Char('c') => self.execute_action(UiAction::CopyTranscript),
+            KeyCode::Char('y') => self.execute_action(UiAction::CopySummary),
+            KeyCode::Char('Y') => self.execute_action(UiAction::CopyAudio),
+            KeyCode::Char('n') => self.execute_action(UiAction::OpenNote),
+            KeyCode::Char('t') => self.execute_action(UiAction::EditTitle),
+            KeyCode::Char('e') => self.execute_action(UiAction::EditTranscript),
+            KeyCode::Char('p') => self.execute_action(UiAction::OpenSpeaker),
+            KeyCode::Char('a') => self.execute_action(UiAction::RetrySpeakers),
+            KeyCode::Char('R') | KeyCode::Char('P') => self.execute_action(UiAction::RetryOrStart),
             KeyCode::Char('d')
                 if self.focus == Focus::Detail
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -662,13 +1478,15 @@ impl AppState {
                 self.detail_scroll = self.detail_scroll.saturating_add(10);
             }
             KeyCode::Char('d') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_delete_modal();
+                self.execute_action(UiAction::DeleteMeeting);
             }
             KeyCode::Delete | KeyCode::Backspace if self.focus == Focus::Sidebar => {
-                self.open_delete_modal();
+                self.execute_action(UiAction::DeleteMeeting);
             }
             KeyCode::Char('h') if self.focus == Focus::Detail => {
-                self.focus = Focus::Sidebar;
+                if !self.sidebar_collapsed {
+                    self.focus = Focus::Sidebar;
+                }
             }
             KeyCode::Char('l') if self.focus == Focus::Sidebar => {
                 self.focus = Focus::Detail;
@@ -703,9 +1521,468 @@ impl AppState {
             KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
             KeyCode::Enter => match self.focus {
                 Focus::Sidebar => self.focus = Focus::Detail,
-                Focus::Detail => self.play_selected_turn(),
+                Focus::Detail => self.execute_action(UiAction::PlaySelectedTurn),
             },
             _ => {}
+        }
+    }
+
+    fn submit_confirm_delete(&mut self, id: &str, error: &mut Option<String>) -> bool {
+        self.player.stop_if_meeting(id);
+        match self.workspace.delete_meeting(id) {
+            Ok(()) => {
+                self.refresh_overview();
+                self.show_toast("회의를 삭제했습니다.", false);
+                false
+            }
+            Err(err) => {
+                *error = Some(err.to_string());
+                true
+            }
+        }
+    }
+
+    fn submit_edit_title(
+        &mut self,
+        meeting_id: &str,
+        original: &str,
+        input: &LineInput,
+        error: &mut Option<String>,
+    ) -> bool {
+        let text = input.as_str().trim().to_owned();
+        if text.is_empty() {
+            *error = Some("회의 제목을 입력해 주세요.".into());
+            true
+        } else if text == original {
+            false
+        } else {
+            match self.workspace.edit_transcript(
+                meeting_id,
+                Vec::new(),
+                Some(TitleEdit {
+                    original: original.to_owned(),
+                    text,
+                }),
+            ) {
+                Ok(()) => {
+                    self.refresh_overview();
+                    self.show_toast("제목을 저장했습니다.", false);
+                    false
+                }
+                Err(err) => {
+                    *error = Some(err.to_string());
+                    true
+                }
+            }
+        }
+    }
+
+    fn submit_note(&mut self, note: &mut NoteModalState, toast: bool) -> bool {
+        let text = note.editor.text();
+        match self.workspace.save_meeting_note(&note.meeting_id, &text) {
+            Ok(()) => {
+                self.refresh_overview();
+                if toast {
+                    self.show_toast("메모를 저장했습니다.", false);
+                }
+                false
+            }
+            Err(err) => {
+                note.error = Some(err.to_string());
+                true
+            }
+        }
+    }
+
+    fn submit_edit_transcript(&mut self, edit: &mut TranscriptEditState) -> bool {
+        let title_trimmed = edit.title_input.as_str().trim().to_owned();
+        let body_trimmed = edit.body_editor.text().trim().to_owned();
+        if title_trimmed.is_empty() {
+            edit.error = Some("회의 제목을 입력해 주세요.".into());
+            return true;
+        }
+        if body_trimmed.is_empty() {
+            edit.error = Some("구간 전체를 비울 수 없습니다.".into());
+            return true;
+        }
+        let title_edit = (title_trimmed != edit.original_title).then(|| TitleEdit {
+            original: edit.original_title.clone(),
+            text: title_trimmed,
+        });
+        let blocks = if edit.body_editor.text().trim() == edit.turn.joined_text().trim() {
+            Vec::new()
+        } else {
+            vec![align_transcript_edit(&edit.turn, &edit.body_editor.text())]
+        };
+        if blocks.is_empty() && title_edit.is_none() {
+            return false;
+        }
+        match self
+            .workspace
+            .edit_transcript(&edit.meeting_id, blocks, title_edit)
+        {
+            Ok(()) => {
+                self.refresh_overview();
+                self.show_toast("전사문을 저장했습니다.", false);
+                false
+            }
+            Err(err) => {
+                edit.error = Some(err.to_string());
+                true
+            }
+        }
+    }
+
+    fn submit_speaker_pick(&mut self, spk: &mut SpeakerModalState) -> bool {
+        if spk.selected_idx >= spk.speakers.len() {
+            spk.adding = true;
+            spk.error = None;
+            return true;
+        }
+        let (target_id, _) = spk.speakers[spk.selected_idx];
+        if Some(target_id) == spk.source {
+            return false;
+        }
+        let change = SpeakerChange {
+            first_segment: spk.first_segment,
+            last_segment: spk.last_segment,
+            source: spk.source,
+            scope: spk.scope(),
+            target: SpeakerTarget::Existing { id: target_id },
+        };
+        match self.workspace.assign_speaker(&spk.meeting_id, change) {
+            Ok(()) => {
+                self.refresh_overview();
+                self.show_toast("참여자를 변경했습니다.", false);
+                false
+            }
+            Err(err) => {
+                spk.error = Some(err.to_string());
+                true
+            }
+        }
+    }
+
+    fn apply_settings_accent(&mut self, settings: &mut SettingsState, idx: usize) {
+        settings.accent_idx = idx % AccentColor::ALL.len();
+        let color = AccentColor::ALL[settings.accent_idx];
+        match self.workspace.set_accent(color) {
+            Ok(outcome) => {
+                self.refresh_overview();
+                settings.feedback = Some(format_save_feedback(
+                    &format!("테마: {}", color.label()),
+                    outcome,
+                ));
+                settings.error = None;
+            }
+            Err(err) => settings.error = Some(err.to_string()),
+        }
+    }
+
+    fn apply_settings_language(&mut self, settings: &mut SettingsState, idx: usize) {
+        settings.language_idx = idx % SUPPORTED_LANGUAGE_PRESETS.len();
+        let (code, label) = SUPPORTED_LANGUAGE_PRESETS[settings.language_idx];
+        match self.workspace.set_language(code) {
+            Ok(outcome) => {
+                self.refresh_overview();
+                settings.doctor = setup::collect_doctor_report(&self.workspace).ok();
+                settings.feedback = Some(format_save_feedback(
+                    &format!("전사 언어: {label} ({code})"),
+                    outcome,
+                ));
+                settings.error = None;
+            }
+            Err(err) => settings.error = Some(err.to_string()),
+        }
+    }
+
+    fn save_settings_prompt(&mut self, settings: &mut SettingsState) {
+        let text = settings.prompt_editor.text();
+        match self.workspace.set_summary_prompt(&text) {
+            Ok(outcome) => {
+                self.refresh_overview();
+                settings.feedback = Some(format_save_feedback(
+                    "요약 프롬프트를 저장했습니다.",
+                    outcome,
+                ));
+                settings.error = None;
+            }
+            Err(err) => settings.error = Some(err.to_string()),
+        }
+    }
+
+    fn reset_settings_prompt(&mut self, settings: &mut SettingsState) {
+        settings.prompt_editor = MultilineEditor::new(DEFAULT_SUMMARY_PROMPT);
+        settings.prompt_editor.move_cursor_to_start();
+        match self.workspace.set_summary_prompt(DEFAULT_SUMMARY_PROMPT) {
+            Ok(outcome) => {
+                self.refresh_overview();
+                settings.feedback = Some(format_save_feedback(
+                    "기본 문구로 복원했습니다.",
+                    outcome,
+                ));
+                settings.error = None;
+            }
+            Err(err) => settings.error = Some(err.to_string()),
+        }
+    }
+
+    fn open_pick_model_modal(&self, slot: ModelSlot) -> Modal {
+        let start = self.default_model_browse_dir();
+        Modal::PickModel {
+            slot,
+            browser: FileBrowserState::new(start, slot.extensions()),
+        }
+    }
+
+    fn finish_import_pick(&mut self, browser: &mut FileBrowserState, path: &Path) -> bool {
+        if path.is_file() {
+            self.import_file_path(path);
+            false
+        } else {
+            browser.error = Some("오디오 파일(.m4a, .mp3, .wav)을 선택해 주세요.".into());
+            true
+        }
+    }
+
+    fn finish_model_pick(
+        &mut self,
+        slot: ModelSlot,
+        browser: &mut FileBrowserState,
+        path: &Path,
+    ) -> bool {
+        match self.workspace.set_model_path(slot, Some(path.to_path_buf())) {
+            Ok(outcome) => {
+                self.refresh_overview();
+                let msg = format_save_feedback(
+                    &format!("{} 경로 설정: {}", slot.label(), path.display()),
+                    outcome,
+                );
+                self.show_toast(msg, false);
+                false
+            }
+            Err(err) => {
+                browser.error = Some(err.to_string());
+                true
+            }
+        }
+    }
+
+    fn handle_modal_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let col = mouse.column;
+        let row = mouse.row;
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                let prev = self
+                    .hover_pos
+                    .and_then(|(c, r)| self.modal_hit_at(c, r))
+                    .map(|(i, _)| i);
+                self.hover_pos = Some((col, row));
+                let next = self.modal_hit_at(col, row).map(|(i, _)| i);
+                prev != next
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.hover_pos = Some((col, row));
+                let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                match &mut self.modal {
+                    Some(Modal::ImportAudio(browser) | Modal::PickModel { browser, .. }) => {
+                        browser.focus_input = false;
+                        if up {
+                            browser.selected = browser.selected.saturating_sub(1);
+                        } else if !browser.entries.is_empty() {
+                            browser.selected =
+                                (browser.selected + 1).min(browser.entries.len() - 1);
+                        }
+                        true
+                    }
+                    Some(Modal::SpeakerChange(spk))
+                        if spk.renaming.is_none() && !spk.adding =>
+                    {
+                        if up {
+                            spk.selected_idx = spk.selected_idx.saturating_sub(1);
+                        } else {
+                            spk.selected_idx = (spk.selected_idx + 1).min(spk.speakers.len());
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.hover_pos = Some((col, row));
+                let is_double = self.check_double_click(col, row);
+                let hit = self.modal_hit_at(col, row).map(|(_, click)| click);
+
+                if hit.is_none() {
+                    if self.regions.modal_rect.width > 0
+                        && !rect_contains(self.regions.modal_rect, col, row)
+                    {
+                        let Some(mut modal) = self.modal.take() else {
+                            return false;
+                        };
+                        let keep = match &mut modal {
+                            Modal::EditTranscript(_) => true,
+                            Modal::SetupProgress(progress) if progress.running => true,
+                            Modal::MeetingNote(note) => self.submit_note(note, false),
+                            _ => false,
+                        };
+                        if keep && self.modal.is_none() {
+                            self.modal = Some(modal);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+
+                let click = hit.unwrap();
+                let Some(mut modal) = self.modal.take() else {
+                    return false;
+                };
+                let mut keep = true;
+                match (&mut modal, click) {
+                    (_, ModalClick::CloseModal) => {
+                        keep = match &mut modal {
+                            Modal::SetupProgress(progress) if progress.running => true,
+                            Modal::MeetingNote(note) => self.submit_note(note, false),
+                            _ => false,
+                        };
+                    }
+                    (Modal::NewRecordingTitle(input), ModalClick::ConfirmPrimary) => {
+                        let title = input.as_str().trim().to_owned();
+                        keep = false;
+                        self.start_recording_with_title(&title);
+                    }
+                    (
+                        Modal::EditTitle {
+                            meeting_id,
+                            original,
+                            input,
+                            error,
+                        },
+                        ModalClick::ConfirmPrimary,
+                    ) => {
+                        keep = self.submit_edit_title(meeting_id, original, input, error);
+                    }
+                    (Modal::MeetingNote(note), ModalClick::ConfirmPrimary) => {
+                        keep = self.submit_note(note, true);
+                    }
+                    (Modal::MeetingNote(_), ModalClick::NoteTogglePin) => {
+                        self.pinned_note = !self.pinned_note;
+                    }
+                    (Modal::EditTranscript(edit), ModalClick::ConfirmPrimary) => {
+                        keep = self.submit_edit_transcript(edit);
+                    }
+                    (Modal::ConfirmDelete { id, error, .. }, ModalClick::ConfirmDeleteYes) => {
+                        keep = self.submit_confirm_delete(id, error);
+                    }
+                    (Modal::ConfirmQuitRecording, ModalClick::ConfirmQuitSave) => {
+                        match self.workspace.stop_recording() {
+                            Ok(_) => {
+                                self.should_quit = true;
+                                keep = false;
+                            }
+                            Err(err) => {
+                                self.show_toast(err.to_string(), true);
+                                keep = false;
+                            }
+                        }
+                    }
+                    (Modal::ConfirmQuitRecording, ModalClick::ConfirmQuitDiscard) => {
+                        let _ = self.workspace.cancel_active_recording();
+                        self.should_quit = true;
+                        keep = false;
+                    }
+                    (
+                        Modal::ImportAudio(browser) | Modal::PickModel { browser, .. },
+                        ModalClick::BrowserFocusInput,
+                    ) => {
+                        browser.focus_input = true;
+                    }
+                    (Modal::ImportAudio(browser), ModalClick::BrowserRow(idx)) => {
+                        browser.focus_input = false;
+                        if idx < browser.entries.len() {
+                            let activate = browser.selected == idx || is_double;
+                            browser.selected = idx;
+                            if activate {
+                                let entry = browser.entries[idx].clone();
+                                if entry.is_dir {
+                                    browser.cd(entry.path);
+                                } else {
+                                    keep = self.finish_import_pick(browser, &entry.path);
+                                }
+                            }
+                        }
+                    }
+                    (Modal::PickModel { slot, browser }, ModalClick::BrowserRow(idx)) => {
+                        browser.focus_input = false;
+                        let chosen_slot = *slot;
+                        if idx < browser.entries.len() {
+                            let activate = browser.selected == idx || is_double;
+                            browser.selected = idx;
+                            if activate {
+                                let entry = browser.entries[idx].clone();
+                                if entry.is_dir {
+                                    browser.cd(entry.path);
+                                } else {
+                                    keep = self.finish_model_pick(chosen_slot, browser, &entry.path);
+                                }
+                            }
+                        }
+                    }
+                    (Modal::SpeakerChange(spk), ModalClick::SpeakerRow(idx)) => {
+                        spk.renaming = None;
+                        spk.adding = false;
+                        if idx < spk.speakers.len() {
+                            let activate = spk.selected_idx == idx || is_double;
+                            spk.selected_idx = idx;
+                            if activate {
+                                keep = self.submit_speaker_pick(spk);
+                            }
+                        }
+                    }
+                    (Modal::SpeakerChange(spk), ModalClick::SpeakerAddNew) => {
+                        spk.renaming = None;
+                        spk.selected_idx = spk.speakers.len();
+                        spk.adding = true;
+                        spk.error = None;
+                    }
+                    (Modal::SpeakerChange(spk), ModalClick::SpeakerScope(scope)) => {
+                        spk.scope_idx = scope.min(2);
+                    }
+                    (Modal::Settings(settings), ModalClick::SettingsAccent(idx)) => {
+                        settings.section = SettingsSection::Accent;
+                        self.apply_settings_accent(settings, idx);
+                    }
+                    (Modal::Settings(settings), ModalClick::SettingsLanguage(idx)) => {
+                        settings.section = SettingsSection::Language;
+                        self.apply_settings_language(settings, idx);
+                    }
+                    (Modal::Settings(settings), ModalClick::SettingsSection(section)) => {
+                        settings.section = section;
+                    }
+                    (Modal::Settings(settings), ModalClick::SettingsSavePrompt) => {
+                        settings.section = SettingsSection::Prompt;
+                        self.save_settings_prompt(settings);
+                    }
+                    (Modal::Settings(settings), ModalClick::SettingsResetPrompt) => {
+                        settings.section = SettingsSection::Prompt;
+                        self.reset_settings_prompt(settings);
+                    }
+                    (Modal::Settings(_), ModalClick::SettingsPickModel(slot)) => {
+                        modal = self.open_pick_model_modal(slot);
+                    }
+                    (Modal::Settings(_), ModalClick::SettingsRunSetup) => {
+                        keep = false;
+                        self.start_background_setup(SetupOptions::default());
+                    }
+                    _ => {}
+                }
+                if keep && self.modal.is_none() {
+                    self.modal = Some(modal);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -745,17 +2022,7 @@ impl AppState {
             Modal::ConfirmDelete { id, error, .. } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => keep = false,
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('d') => {
-                    self.player.stop_if_meeting(id);
-                    match self.workspace.delete_meeting(id) {
-                        Ok(()) => {
-                            self.refresh_overview();
-                            self.show_toast("회의를 삭제했습니다.", false);
-                            keep = false;
-                        }
-                        Err(err) => {
-                            *error = Some(err.to_string());
-                        }
-                    }
+                    keep = self.submit_confirm_delete(id, error);
                 }
                 _ => {}
             },
@@ -780,28 +2047,7 @@ impl AppState {
                 match key.code {
                     KeyCode::Esc => keep = false,
                     KeyCode::Enter | KeyCode::Char('s') if key.code == KeyCode::Enter || ctrl => {
-                        let text = input.as_str().trim().to_owned();
-                        if text.is_empty() {
-                            *error = Some("회의 제목을 입력해 주세요.".into());
-                        } else if text == *original {
-                            keep = false;
-                        } else {
-                            match self.workspace.edit_transcript(
-                                meeting_id,
-                                Vec::new(),
-                                Some(TitleEdit {
-                                    original: original.clone(),
-                                    text,
-                                }),
-                            ) {
-                                Ok(()) => {
-                                    self.refresh_overview();
-                                    self.show_toast("제목을 저장했습니다.", false);
-                                    keep = false;
-                                }
-                                Err(err) => *error = Some(err.to_string()),
-                            }
-                        }
+                        keep = self.submit_edit_title(meeting_id, original, input, error);
                     }
                     _ => {
                         *error = None;
@@ -814,12 +2060,7 @@ impl AppState {
                 match imported {
                     BrowserAction::Cancel => keep = false,
                     BrowserAction::Picked(path) => {
-                        if path.is_file() {
-                            keep = false;
-                            self.import_file_path(&path);
-                        } else {
-                            browser.error = Some("오디오 파일(.m4a, .mp3, .wav)을 선택해 주세요.".into());
-                        }
+                        keep = self.finish_import_pick(browser, &path);
                     }
                     BrowserAction::None => {}
                 }
@@ -829,18 +2070,7 @@ impl AppState {
                 match handle_file_browser_key(browser, key) {
                     BrowserAction::Cancel => keep = false,
                     BrowserAction::Picked(path) => {
-                        match self.workspace.set_model_path(chosen_slot, Some(path.clone())) {
-                            Ok(outcome) => {
-                                self.refresh_overview();
-                                let msg = format_save_feedback(
-                                    &format!("{} 경로 설정: {}", chosen_slot.label(), path.display()),
-                                    outcome,
-                                );
-                                self.show_toast(msg, false);
-                                keep = false;
-                            }
-                            Err(err) => browser.error = Some(err.to_string()),
-                        }
+                        keep = self.finish_model_pick(chosen_slot, browser, &path);
                     }
                     BrowserAction::None => {}
                 }
@@ -852,25 +2082,10 @@ impl AppState {
                         self.pinned_note = !self.pinned_note;
                     }
                     KeyCode::Char('s') if ctrl => {
-                        let text = note.editor.text();
-                        match self.workspace.save_meeting_note(&note.meeting_id, &text) {
-                            Ok(()) => {
-                                self.refresh_overview();
-                                self.show_toast("메모를 저장했습니다.", false);
-                                keep = false;
-                            }
-                            Err(err) => note.error = Some(err.to_string()),
-                        }
+                        keep = self.submit_note(note, true);
                     }
                     KeyCode::Esc => {
-                        let text = note.editor.text();
-                        match self.workspace.save_meeting_note(&note.meeting_id, &text) {
-                            Ok(()) => {
-                                self.refresh_overview();
-                                keep = false;
-                            }
-                            Err(err) => note.error = Some(err.to_string()),
-                        }
+                        keep = self.submit_note(note, false);
                     }
                     _ => {
                         note.error = None;
@@ -886,39 +2101,7 @@ impl AppState {
                         edit.focus_title = !edit.focus_title;
                     }
                     KeyCode::Char('s') if ctrl => {
-                        let title_trimmed = edit.title_input.as_str().trim().to_owned();
-                        let body_trimmed = edit.body_editor.text().trim().to_owned();
-                        if title_trimmed.is_empty() {
-                            edit.error = Some("회의 제목을 입력해 주세요.".into());
-                        } else if body_trimmed.is_empty() {
-                            edit.error = Some("구간 전체를 비울 수 없습니다.".into());
-                        } else {
-                            let title_edit = (title_trimmed != edit.original_title).then(|| TitleEdit {
-                                original: edit.original_title.clone(),
-                                text: title_trimmed,
-                            });
-                            let blocks = if edit.body_editor.text().trim() == edit.turn.joined_text().trim() {
-                                Vec::new()
-                            } else {
-                                vec![align_transcript_edit(&edit.turn, &edit.body_editor.text())]
-                            };
-                            if blocks.is_empty() && title_edit.is_none() {
-                                keep = false;
-                            } else {
-                                match self.workspace.edit_transcript(
-                                    &edit.meeting_id,
-                                    blocks,
-                                    title_edit,
-                                ) {
-                                    Ok(()) => {
-                                        self.refresh_overview();
-                                        self.show_toast("전사문을 저장했습니다.", false);
-                                        keep = false;
-                                    }
-                                    Err(err) => edit.error = Some(err.to_string()),
-                                }
-                            }
-                        }
+                        keep = self.submit_edit_transcript(edit);
                     }
                     _ => {
                         edit.error = None;
@@ -1031,31 +2214,7 @@ impl AppState {
                             }
                         }
                         KeyCode::Enter => {
-                            if spk.selected_idx >= spk.speakers.len() {
-                                spk.adding = true;
-                                spk.error = None;
-                            } else {
-                                let (target_id, _) = spk.speakers[spk.selected_idx];
-                                if Some(target_id) == spk.source {
-                                    keep = false;
-                                } else {
-                                    let change = SpeakerChange {
-                                        first_segment: spk.first_segment,
-                                        last_segment: spk.last_segment,
-                                        source: spk.source,
-                                        scope: spk.scope(),
-                                        target: SpeakerTarget::Existing { id: target_id },
-                                    };
-                                    match self.workspace.assign_speaker(&spk.meeting_id, change) {
-                                        Ok(()) => {
-                                            self.refresh_overview();
-                                            self.show_toast("참여자를 변경했습니다.", false);
-                                            keep = false;
-                                        }
-                                        Err(err) => spk.error = Some(err.to_string()),
-                                    }
-                                }
-                            }
+                            keep = self.submit_speaker_pick(spk);
                         }
                         _ => {}
                     }
@@ -1084,35 +2243,13 @@ impl AppState {
                     _ => match settings.section {
                         SettingsSection::Accent => match key.code {
                             KeyCode::Left | KeyCode::Char('h') => {
-                                settings.accent_idx = (settings.accent_idx + AccentColor::ALL.len() - 1)
+                                let next = (settings.accent_idx + AccentColor::ALL.len() - 1)
                                     % AccentColor::ALL.len();
-                                let color = AccentColor::ALL[settings.accent_idx];
-                                match self.workspace.set_accent(color) {
-                                    Ok(outcome) => {
-                                        self.refresh_overview();
-                                        settings.feedback = Some(format_save_feedback(
-                                            &format!("테마: {}", color.label()),
-                                            outcome,
-                                        ));
-                                        settings.error = None;
-                                    }
-                                    Err(err) => settings.error = Some(err.to_string()),
-                                }
+                                self.apply_settings_accent(settings, next);
                             }
                             KeyCode::Right | KeyCode::Char('l') => {
-                                settings.accent_idx = (settings.accent_idx + 1) % AccentColor::ALL.len();
-                                let color = AccentColor::ALL[settings.accent_idx];
-                                match self.workspace.set_accent(color) {
-                                    Ok(outcome) => {
-                                        self.refresh_overview();
-                                        settings.feedback = Some(format_save_feedback(
-                                            &format!("테마: {}", color.label()),
-                                            outcome,
-                                        ));
-                                        settings.error = None;
-                                    }
-                                    Err(err) => settings.error = Some(err.to_string()),
-                                }
+                                let next = (settings.accent_idx + 1) % AccentColor::ALL.len();
+                                self.apply_settings_accent(settings, next);
                             }
                             KeyCode::Char('j') | KeyCode::Down => {
                                 settings.section = SettingsSection::Language;
@@ -1121,41 +2258,16 @@ impl AppState {
                         },
                         SettingsSection::Language => match key.code {
                             KeyCode::Left | KeyCode::Char('h') => {
-                                settings.language_idx =
-                                    (settings.language_idx + SUPPORTED_LANGUAGE_PRESETS.len() - 1)
-                                        % SUPPORTED_LANGUAGE_PRESETS.len();
-                                let (code, label) = SUPPORTED_LANGUAGE_PRESETS[settings.language_idx];
-                                match self.workspace.set_language(code) {
-                                    Ok(outcome) => {
-                                        self.refresh_overview();
-                                        settings.doctor =
-                                            setup::collect_doctor_report(&self.workspace).ok();
-                                        settings.feedback = Some(format_save_feedback(
-                                            &format!("전사 언어: {label} ({code})"),
-                                            outcome,
-                                        ));
-                                        settings.error = None;
-                                    }
-                                    Err(err) => settings.error = Some(err.to_string()),
-                                }
+                                let next = (settings.language_idx
+                                    + SUPPORTED_LANGUAGE_PRESETS.len()
+                                    - 1)
+                                    % SUPPORTED_LANGUAGE_PRESETS.len();
+                                self.apply_settings_language(settings, next);
                             }
                             KeyCode::Right | KeyCode::Char('l') => {
-                                settings.language_idx =
+                                let next =
                                     (settings.language_idx + 1) % SUPPORTED_LANGUAGE_PRESETS.len();
-                                let (code, label) = SUPPORTED_LANGUAGE_PRESETS[settings.language_idx];
-                                match self.workspace.set_language(code) {
-                                    Ok(outcome) => {
-                                        self.refresh_overview();
-                                        settings.doctor =
-                                            setup::collect_doctor_report(&self.workspace).ok();
-                                        settings.feedback = Some(format_save_feedback(
-                                            &format!("전사 언어: {label} ({code})"),
-                                            outcome,
-                                        ));
-                                        settings.error = None;
-                                    }
-                                    Err(err) => settings.error = Some(err.to_string()),
-                                }
+                                self.apply_settings_language(settings, next);
                             }
                             KeyCode::Char('k') | KeyCode::Up => {
                                 settings.section = SettingsSection::Accent;
@@ -1166,35 +2278,8 @@ impl AppState {
                             _ => {}
                         },
                         SettingsSection::Prompt => match key.code {
-                            KeyCode::Char('s') if ctrl => {
-                                let text = settings.prompt_editor.text();
-                                match self.workspace.set_summary_prompt(&text) {
-                                    Ok(outcome) => {
-                                        self.refresh_overview();
-                                        settings.feedback = Some(format_save_feedback(
-                                            "요약 프롬프트를 저장했습니다.",
-                                            outcome,
-                                        ));
-                                        settings.error = None;
-                                    }
-                                    Err(err) => settings.error = Some(err.to_string()),
-                                }
-                            }
-                            KeyCode::Char('d') if ctrl => {
-                                settings.prompt_editor = MultilineEditor::new(DEFAULT_SUMMARY_PROMPT);
-                                settings.prompt_editor.move_cursor_to_start();
-                                match self.workspace.set_summary_prompt(DEFAULT_SUMMARY_PROMPT) {
-                                    Ok(outcome) => {
-                                        self.refresh_overview();
-                                        settings.feedback = Some(format_save_feedback(
-                                            "기본 문구로 복원했습니다.",
-                                            outcome,
-                                        ));
-                                        settings.error = None;
-                                    }
-                                    Err(err) => settings.error = Some(err.to_string()),
-                                }
-                            }
+                            KeyCode::Char('s') if ctrl => self.save_settings_prompt(settings),
+                            KeyCode::Char('d') if ctrl => self.reset_settings_prompt(settings),
                             _ => {
                                 settings.error = None;
                                 settings.feedback = None;
@@ -1203,34 +2288,13 @@ impl AppState {
                         },
                         SettingsSection::Models => match key.code {
                             KeyCode::Char('w') => {
-                                let start = self.default_model_browse_dir();
-                                modal = Modal::PickModel {
-                                    slot: ModelSlot::Whisper,
-                                    browser: FileBrowserState::new(
-                                        start,
-                                        ModelSlot::Whisper.extensions(),
-                                    ),
-                                };
+                                modal = self.open_pick_model_modal(ModelSlot::Whisper);
                             }
                             KeyCode::Char('g') => {
-                                let start = self.default_model_browse_dir();
-                                modal = Modal::PickModel {
-                                    slot: ModelSlot::Segmentation,
-                                    browser: FileBrowserState::new(
-                                        start,
-                                        ModelSlot::Segmentation.extensions(),
-                                    ),
-                                };
+                                modal = self.open_pick_model_modal(ModelSlot::Segmentation);
                             }
                             KeyCode::Char('b') => {
-                                let start = self.default_model_browse_dir();
-                                modal = Modal::PickModel {
-                                    slot: ModelSlot::Embedding,
-                                    browser: FileBrowserState::new(
-                                        start,
-                                        ModelSlot::Embedding.extensions(),
-                                    ),
-                                };
+                                modal = self.open_pick_model_modal(ModelSlot::Embedding);
                             }
                             KeyCode::Char('d') => {
                                 keep = false;
@@ -1680,6 +2744,20 @@ impl AppState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    Divider,
+    SearchBox,
+    Seekbar,
+    PinnedNote,
+    Button(usize),
+    MeetingRow(usize),
+    TurnRow(usize),
+    ContextItem(usize),
+    ModalHit(usize),
+}
+
 const AUDIO_EXTENSIONS: &[&str] = &["m4a", "mp3", "wav"];
 
 fn format_save_feedback(base: &str, outcome: SaveOutcome) -> String {
@@ -1871,15 +2949,18 @@ pub fn run_tui(workspace: Arc<Workspace>) -> Result<()> {
 
         if event::poll(poll_timeout)? {
             let ev = event::read()?;
-            app.handle_event(ev);
+            if app.handle_event(ev) {
+                needs_draw = true;
+            }
             while event::poll(Duration::ZERO)? {
                 let ev = event::read()?;
-                app.handle_event(ev);
+                if app.handle_event(ev) {
+                    needs_draw = true;
+                }
                 if app.should_quit {
                     break;
                 }
             }
-            needs_draw = true;
         }
     }
 
