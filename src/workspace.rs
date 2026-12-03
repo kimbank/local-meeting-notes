@@ -92,6 +92,12 @@ enum ProcessingJob {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobGlossary {
+    Configured,
+    Omit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessingStage {
     Transcript,
     Speakers,
@@ -452,18 +458,26 @@ impl Workspace {
     }
 
     pub fn start_processing(self: &Arc<Self>, id: &str) -> Result<()> {
-        self.queue_transcript(id, TranscriptMode::Resume)
+        self.queue_transcript(id, TranscriptMode::Resume, JobGlossary::Configured)
     }
 
-    pub fn retranscribe(self: &Arc<Self>, id: &str) -> Result<()> {
-        self.queue_transcript(id, TranscriptMode::Replace)
+    pub fn retranscribe(self: &Arc<Self>, id: &str, glossary: JobGlossary) -> Result<()> {
+        self.queue_transcript(id, TranscriptMode::Replace, glossary)
     }
 
-    fn queue_transcript(self: &Arc<Self>, id: &str, mode: TranscriptMode) -> Result<()> {
+    fn queue_transcript(
+        self: &Arc<Self>,
+        id: &str,
+        mode: TranscriptMode,
+        glossary: JobGlossary,
+    ) -> Result<()> {
         let cfg = self.config_snapshot();
-        let models = cfg
+        let mut models = cfg
             .whisper_model()
             .ok_or("먼저 Whisper 모델 경로를 지정하거나 sotes setup --models를 실행해 주세요.")?;
+        if glossary == JobGlossary::Omit {
+            models.glossary_prompt = None;
+        }
         if !cfg.missing_engines().is_empty() {
             return Err("ffmpeg 및 whisper-cli 실행 엔진을 준비해 주세요.".into());
         }
@@ -742,6 +756,45 @@ mod tests {
             other.id
         );
         assert!(processing.queues[0].next_job().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn omitting_the_glossary_changes_only_the_selected_retranscription_job() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let mut cfg = RuntimeConfig::for_test(scratch.path().join("data"));
+        let model = scratch.path().join("model.bin");
+        fs::write(&model, "model")?;
+        cfg.file_config.models.whisper = Some(model.display().to_string());
+        // The queue stays paused; no subprocess should start.
+        let engine = std::env::current_exe()?.display().to_string();
+        cfg.file_config.engines.ffmpeg = Some(engine.clone());
+        cfg.file_config.engines.whisper = Some(engine);
+        let config_path = cfg.config_path.clone();
+        let workspace = Workspace::open(cfg)?;
+        workspace.set_glossary(vec!["나래팀".into()])?;
+        let saved_config = fs::read(&config_path)?;
+        workspace.set_recording_priority(true);
+
+        let source = scratch.path().join("recording.wav");
+        fs::write(&source, "audio")?;
+        for mode in [JobGlossary::Omit, JobGlossary::Configured] {
+            let meeting = workspace.store.import_audio(&source, "ready")?;
+            workspace.retranscribe(&meeting.id, mode)?;
+        }
+        let mut processing = workspace.processing.lock().unwrap();
+        let queue = &mut processing.queues[ProcessingStage::Transcript as usize];
+        assert!(queue.set_paused(false));
+        for expected in [None, Some("나래팀")] {
+            let Some(ProcessingJob::Transcript(_, models, _, TranscriptMode::Replace)) =
+                queue.next_job()
+            else {
+                panic!("expected queued retranscription")
+            };
+            assert_eq!(models.glossary_prompt.as_deref(), expected);
+        }
+        assert_eq!(workspace.config_snapshot().file_config.glossary, ["나래팀"]);
+        assert_eq!(fs::read(config_path)?, saved_config);
         Ok(())
     }
 

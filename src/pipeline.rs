@@ -205,31 +205,85 @@ fn validate_transcript(segments: &[Segment], require_text: bool) -> Result<()> {
         return Err("새 전사 결과가 비어 저장하지 않았습니다.".into());
     }
     if has_transcript_loop(segments) {
-        return Err("전사 결과 대부분에 같은 문장이 반복되어 저장하지 않았습니다. 다른 Whisper 모델로 다시 시도해 주세요.".into());
+        return Err("전사 결과에 같은 문장이 장시간 반복되어 저장하지 않았습니다. 다른 Whisper 모델로 다시 시도해 주세요.".into());
     }
     Ok(())
 }
 
 fn has_transcript_loop(segments: &[Segment]) -> bool {
-    // Require a sustained, whole-transcript failure; normal short repetitions are common in speech.
     const MIN_OCCURRENCES: usize = 20;
+    const MIN_SPAN: f64 = 30.0;
+    const MAX_PHRASES: usize = 3;
     if segments.len() < MIN_OCCURRENCES {
         return false;
     }
-    let mut counts = HashMap::new();
-    for segment in segments {
-        let (count, first_start) = counts
-            .entry(segment.text.trim())
-            .or_insert((0, segment.start));
+
+    // Use the same key across punctuation, spacing and case variations.
+    let keys: Vec<String> = segments
+        .iter()
+        .map(|segment| {
+            segment
+                .text
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .collect();
+    let mut totals = HashMap::new();
+    let mut short_counts = HashMap::new();
+    let mut last_seen = HashMap::new();
+    let mut run_start = 0;
+    for (index, (segment, key)) in segments.iter().zip(&keys).enumerate() {
+        let key = key.as_str();
+        // Short replies are common. Only flag one dominating almost the entire meeting for minutes.
+        if key.chars().nth(3).is_none() {
+            let (count, first_start) = short_counts.entry(key).or_insert((0, segment.start));
+            *count += 1;
+            if !key.is_empty()
+                && *count >= 100
+                && *count * 100 >= segments.len() * 95
+                && segment.end - *first_start >= 180.0
+            {
+                return true;
+            }
+            last_seen.clear();
+            run_start = index + 1;
+            continue;
+        }
+        let (count, _, last_end) = totals.entry(key).or_insert((0, segment.start, segment.end));
         *count += 1;
-        if *count >= MIN_OCCURRENCES
-            && *count * 10 >= segments.len() * 9
-            && segment.end - *first_start >= 30.0
+        *last_end = segment.end;
+
+        // Track the longest contiguous run containing at most three different phrases.
+        if index > 0 && segment.start - segments[index - 1].end > 5.0 {
+            last_seen.clear();
+            run_start = index;
+        }
+        last_seen.insert(key, index);
+        if last_seen.len() > MAX_PHRASES {
+            let (&oldest, &last_index) = last_seen.iter().min_by_key(|(_, i)| *i).unwrap();
+            last_seen.remove(oldest);
+            run_start = last_index + 1;
+        }
+        if index + 1 - run_start >= MIN_OCCURRENCES
+            && segment.end - segments[run_start].start >= MIN_SPAN
         {
             return true;
         }
     }
-    false
+
+    // A recurring phrase can be interspersed with unrelated lines. Count only the
+    // top three recurring phrases, so varied dialogue cannot accumulate into a match.
+    let mut recurring: Vec<_> = totals.into_values().filter(|(n, _, _)| *n >= 4).collect();
+    recurring.sort_unstable_by_key(|&(n, _, _)| std::cmp::Reverse(n));
+    let (mut count, mut start, mut end) = (0, f64::INFINITY, 0.0_f64);
+    for (n, first, last) in recurring.into_iter().take(MAX_PHRASES) {
+        count += n;
+        start = start.min(first);
+        end = end.max(last);
+    }
+    count >= MIN_OCCURRENCES && count * 10 >= segments.len() * 9 && end - start >= MIN_SPAN
 }
 
 fn write_audio_range(
@@ -629,6 +683,10 @@ mod tests {
         }
         assert!(has_transcript_loop(&repeated));
         repeated[10].text = "다음 안건".into();
+        assert!(has_transcript_loop(&repeated)); // a long uninterrupted tail still repeats
+        for segment in repeated.iter_mut().step_by(2) {
+            segment.text = format!("각기 다른 안건 {}", segment.id);
+        }
         assert!(!has_transcript_loop(&repeated));
         let rapid: Vec<_> = (0..25)
             .map(|i| Segment {
@@ -640,6 +698,73 @@ mod tests {
         assert!(!has_transcript_loop(&rapid));
         assert!(validate_transcript(&[], false).is_ok());
         assert!(validate_transcript(&[], true).is_err());
+    }
+
+    #[test]
+    fn recognizes_dominant_variants_scattered_across_a_meeting() {
+        // Reproduce the counts from the incident with synthetic text; the most frequent
+        // phrase alone accounts for just 89.16%. Gaps prevent local runs in this fixture.
+        let scattered: Vec<_> = (0..3082)
+            .map(|i| {
+                let text = match (i * 37) % 3082 {
+                    0..2748 => "다음 일정은?".into(),
+                    2748..2881 => "다음 일정 말인가요?".into(),
+                    2881..2927 => "안내 시간은?".into(),
+                    2927..2957 => "잠시 기다릴까요?".into(),
+                    other => format!("다른 안건 {other}"),
+                };
+                Segment {
+                    start: (i * 10) as f64,
+                    end: (i * 10 + 2) as f64,
+                    ..test_segment(i, &text)
+                }
+            })
+            .collect();
+        assert!(has_transcript_loop(&scattered));
+    }
+
+    #[test]
+    fn recognizes_a_local_loop_without_rejecting_short_replies_or_normal_dialogue() {
+        let mut varied: Vec<_> = (0..180)
+            .map(|i| test_segment(i, &format!("서로 다른 발화 {i}")))
+            .collect();
+        for (i, segment) in varied[60..100].iter_mut().enumerate() {
+            segment.text = ["네", "맞아요", "예"][i % 3].into();
+        }
+        assert!(!has_transcript_loop(&varied));
+        for (i, segment) in varied[60..100].iter_mut().enumerate() {
+            segment.text = [
+                "정확한 일정인가요?",
+                "정확한 일정인가요.",
+                "일정이 언제인가요?",
+                "일정 정했나요?",
+            ][i % 4]
+                .into();
+        }
+        assert!(has_transcript_loop(&varied));
+        for (i, segment) in varied.iter_mut().enumerate() {
+            segment.text = format!("회의에서 되풀이하는 다른 표현 {}", i % 8);
+        }
+        assert!(!has_transcript_loop(&varied));
+    }
+
+    #[test]
+    fn short_replies_only_fail_when_one_dominates_an_entire_meeting_for_minutes() {
+        for text in ["네.", "Q?"] {
+            let mut replies: Vec<_> = (0..120).map(|i| test_segment(i, text)).collect();
+            assert!(has_transcript_loop(&replies));
+            assert!(!has_transcript_loop(&replies[..80]));
+            for segment in &mut replies[..7] {
+                segment.text = "예".into();
+            }
+            assert!(!has_transcript_loop(&replies)); // ordinary confirmations below 95%
+            for (i, segment) in replies.iter_mut().enumerate() {
+                segment.text = text.into();
+                segment.start = i as f64;
+                segment.end = (i + 1) as f64;
+            }
+            assert!(!has_transcript_loop(&replies)); // a sequence shorter than three minutes
+        }
     }
 
     #[cfg(unix)]

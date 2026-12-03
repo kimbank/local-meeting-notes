@@ -13,7 +13,7 @@ use crate::{
         DisplayTurn,
     },
     tui,
-    workspace::{ModelSlot, Overview, Workspace},
+    workspace::{JobGlossary, ModelSlot, Overview, Workspace},
     Result,
 };
 use chrono::Local;
@@ -241,6 +241,7 @@ pub enum Modal {
     },
     ConfirmRetranscribe {
         meeting_id: String,
+        has_glossary: bool,
     },
     MeetingNote(NoteModalState),
     EditTitle {
@@ -289,6 +290,7 @@ pub enum UiAction {
 pub enum ModalClick {
     CloseModal,
     ConfirmPrimary,
+    RetranscribeWithoutGlossary,
     NoteTogglePin,
     SettingsAccent(usize),
     SettingsLanguage(usize),
@@ -1958,8 +1960,18 @@ impl AppState {
                     (Modal::ConfirmDelete { id, error, .. }, ModalClick::ConfirmDeleteYes) => {
                         keep = self.submit_confirm_delete(id, error);
                     }
-                    (Modal::ConfirmRetranscribe { meeting_id }, ModalClick::ConfirmPrimary) => {
-                        self.enqueue_retranscription(meeting_id);
+                    (Modal::ConfirmRetranscribe { meeting_id, .. }, ModalClick::ConfirmPrimary) => {
+                        self.enqueue_retranscription(meeting_id, JobGlossary::Configured);
+                        keep = false;
+                    }
+                    (
+                        Modal::ConfirmRetranscribe {
+                            meeting_id,
+                            has_glossary: true,
+                        },
+                        ModalClick::RetranscribeWithoutGlossary,
+                    ) => {
+                        self.enqueue_retranscription(meeting_id, JobGlossary::Omit);
                         keep = false;
                     }
                     (Modal::TranscribeRecording { meeting_id }, ModalClick::ConfirmPrimary) => {
@@ -2093,9 +2105,16 @@ impl AppState {
                 }
                 _ => {}
             },
-            Modal::ConfirmRetranscribe { meeting_id } => match key.code {
+            Modal::ConfirmRetranscribe {
+                meeting_id,
+                has_glossary,
+            } => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    self.enqueue_retranscription(meeting_id);
+                    self.enqueue_retranscription(meeting_id, JobGlossary::Configured);
+                    keep = false;
+                }
+                KeyCode::Char('2') if *has_glossary => {
+                    self.enqueue_retranscription(meeting_id, JobGlossary::Omit);
                     keep = false;
                 }
                 KeyCode::Esc | KeyCode::Char('n') => keep = false,
@@ -2797,18 +2816,31 @@ impl AppState {
                 );
             }
             "ready" | "failed" if meeting.status == "ready" || !meeting.segments.is_empty() => {
-                self.modal = Some(Modal::ConfirmRetranscribe { meeting_id: id });
+                let has_glossary = !self
+                    .workspace
+                    .config_snapshot()
+                    .file_config
+                    .glossary
+                    .is_empty();
+                self.modal = Some(Modal::ConfirmRetranscribe {
+                    meeting_id: id,
+                    has_glossary,
+                });
             }
             "waiting" | "failed" => self.enqueue_transcription(&id),
             _ => self.show_toast("현재 상태에서 전사를 시작할 수 없습니다.", true),
         }
     }
 
-    fn enqueue_retranscription(&mut self, meeting_id: &str) {
-        match self.workspace.retranscribe(meeting_id) {
+    fn enqueue_retranscription(&mut self, meeting_id: &str, glossary: JobGlossary) {
+        match self.workspace.retranscribe(meeting_id, glossary) {
             Ok(()) => {
                 self.pending_retranscriptions.insert(meeting_id.to_owned());
-                self.show_toast("원본 재전사를 대기열에 추가했습니다.", false);
+                let message = match glossary {
+                    JobGlossary::Configured => "원본 재전사를 대기열에 추가했습니다.",
+                    JobGlossary::Omit => "이번 원본 재전사는 용어 사전 없이 진행합니다.",
+                };
+                self.show_toast(message, false);
                 self.refresh_overview();
             }
             Err(err) => self.show_toast(err.to_string(), true),

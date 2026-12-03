@@ -1835,19 +1835,33 @@ fn draw_modal(frame: &mut Frame, app: &mut AppState, modal: &Modal, area: Rect) 
                 .title(title);
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
+            let mut chips = vec![confirm];
+            if matches!(
+                modal,
+                Modal::ConfirmRetranscribe {
+                    has_glossary: true,
+                    ..
+                }
+            ) {
+                chips.push(Chip::destructive(
+                    "[2] 사전 없이",
+                    ModalClick::RetranscribeWithoutGlossary,
+                ));
+            }
+            chips.push(Chip::subtle(cancel, ModalClick::CloseModal));
+            let button_rows = chips.len() as u16;
             frame.render_widget(
                 Paragraph::new(message).wrap(Wrap { trim: false }),
                 Rect::new(
                     inner.x,
                     inner.y,
                     inner.width,
-                    inner.height.saturating_sub(2),
+                    inner.height.saturating_sub(button_rows),
                 ),
             );
-            let chips = [confirm, Chip::subtle(cancel, ModalClick::CloseModal)];
-            if inner.height >= 2 {
+            if inner.height >= button_rows {
                 for (i, chip) in chips.iter().enumerate() {
-                    let y = inner.bottom() - 2 + i as u16;
+                    let y = inner.bottom() - button_rows + i as u16;
                     render_chip_row(
                         frame,
                         Rect::new(inner.x, y, inner.width, 1),
@@ -3179,6 +3193,44 @@ mod tests {
         assert!(app.modal.is_none());
         assert!(app.toast.as_ref().is_some_and(|(_, error, _)| *error));
         assert_eq!(app.selected_meeting().unwrap().segments[0].text, original);
+        Ok(())
+    }
+
+    #[test]
+    fn glossary_bypass_is_optional_and_works_by_number_or_click() -> crate::Result<()> {
+        let (_temp, mut app) = sample_app()?;
+        let mut terminal = Terminal::new(TestBackend::new(36, 20))?;
+        let toggle = ModalClick::RetranscribeWithoutGlossary;
+        app.handle_event(key(KeyCode::Char('P')));
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert!(!app.regions.modal_hits.iter().any(|(_, hit)| *hit == toggle));
+        app.handle_event(key(KeyCode::Char('2')));
+        assert!(matches!(app.modal, Some(Modal::ConfirmRetranscribe { .. })));
+        app.handle_event(key(KeyCode::Esc));
+
+        app.workspace.set_glossary(vec!["나래팀".into()])?;
+        for click in [false, true] {
+            app.handle_event(key(KeyCode::Char('P')));
+            terminal.draw(|frame| draw(frame, &mut app))?;
+            let (button, _) = app
+                .regions
+                .modal_hits
+                .iter()
+                .find(|(_, hit)| *hit == toggle)
+                .unwrap();
+            let event = if click {
+                mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y)
+            } else {
+                key(KeyCode::Char('2'))
+            };
+            app.handle_event(event);
+            assert!(app.modal.is_none());
+            // No model is installed in this workspace. Each input reached the queue check.
+            assert!(app
+                .toast
+                .as_ref()
+                .is_some_and(|(message, error, _)| *error && message.contains("Whisper")));
+        }
         Ok(())
     }
 
