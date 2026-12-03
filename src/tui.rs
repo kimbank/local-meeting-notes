@@ -1562,7 +1562,7 @@ fn draw_bottom_bar(frame: &mut Frame, app: &mut AppState, area: Rect) {
         };
         frame.render_widget(Paragraph::new(format!(" {msg}")).style(style), rows[2]);
     } else {
-        let hints = " [Tab] 창전환  [우클릭/x] 메뉴  [[/]] 폭조절  [\\] 목록숨김  [=] 폭초기화  [?] 도움말  [q] 종료";
+        let hints = " [F2] 작업 메뉴  [Tab] 창전환  [우클릭/x] 항목 메뉴  [[/]] 폭조절  [\\] 목록숨김  [=] 폭초기화  [?] 도움말  [q] 종료";
         frame.render_widget(
             Paragraph::new(truncate_display(hints, usize::from(area.width)))
                 .style(Style::default().fg(Color::Gray)),
@@ -2809,11 +2809,17 @@ fn draw_help_modal(
 
     let body_h = inner.height.saturating_sub(1).max(1);
     let lines = vec![
-        Line::from(Span::styled("탐색 · 패널 크기 · 마우스", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            "탐색 · 패널 크기 · 마우스",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )),
         Line::from("  Tab / h / l       회의 목록 <-> 전사문 상세 이동"),
         Line::from("  j / k / ↑ / ↓     항목/발언 위아래 이동 (클릭 · 휠 스크롤 지원)"),
-        Line::from("  드래그 / [ / ]    경계선 드래그 또는 [ / ] 로 목록 폭 조절 (= 초기화 · \\ 접기)"),
-        Line::from("  우클릭 / x        회의·발언 컨텍스트 메뉴 열기 (상단·헤더·재생바 클릭 지원)"),
+        Line::from(
+            "  드래그 / [ / ]    경계선 드래그 또는 [ / ] 로 목록 폭 조절 (= 초기화 · \\ 접기)",
+        ),
+        Line::from("  F2                작업 메뉴 열기 · ↑/↓ 선택 · Enter 실행 · Esc 닫기"),
+        Line::from("  우클릭 / x        회의·발언 메뉴 (두벌식 ㅓ/ㅏ 이동 · ㅌ 메뉴 · ㅖ 재전사)"),
         Line::from("  /                 회의 제목 검색"),
         Line::from("  g / G             전사문 처음 / 끝 (Home / End) · PgUp / PgDn 한 페이지"),
         Line::from("  Ctrl+u / Ctrl+d   전사문 반 페이지 위 / 아래"),

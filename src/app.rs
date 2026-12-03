@@ -257,6 +257,8 @@ pub enum Modal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
+    OpenContext,
+    Quit,
     OpenHelp,
     OpenSettings,
     OpenImport,
@@ -693,6 +695,8 @@ impl AppState {
     pub fn execute_action(&mut self, action: UiAction) {
         self.context_menu = None;
         match action {
+            UiAction::OpenContext => self.open_context_menu_for_focus(),
+            UiAction::Quit => self.request_quit(),
             UiAction::OpenHelp => self.modal = Some(Modal::Help),
             UiAction::OpenSettings => self.open_settings(),
             UiAction::OpenImport => {
@@ -886,13 +890,13 @@ impl AppState {
         if self.selected_meeting().is_some() {
             self.open_meeting_context_menu(col, row);
         } else {
-            self.open_sidebar_empty_context_menu(col, row);
+            self.open_actions_menu(col, row);
         }
     }
 
     fn open_meeting_context_menu(&mut self, col: u16, row: u16) {
         let Some(meeting) = self.selected_meeting().cloned() else {
-            self.open_sidebar_empty_context_menu(col, row);
+            self.open_actions_menu(col, row);
             return;
         };
         let mut items = Vec::new();
@@ -1075,41 +1079,46 @@ impl AppState {
         });
     }
 
-    fn open_sidebar_empty_context_menu(&mut self, col: u16, row: u16) {
+    fn open_actions_menu(&mut self, col: u16, row: u16) {
+        let recording_label = if self.overview.recording_status == "idle" {
+            "새 녹음 시작"
+        } else {
+            "녹음 종료 및 저장"
+        };
+        let mut items = Vec::new();
+        if let Some(meeting) = self.selected_meeting() {
+            items.push(("선택한 항목의 메뉴", Some("x"), UiAction::OpenContext));
+            if matches!(meeting.status.as_str(), "ready" | "failed" | "waiting") {
+                let label = if meeting.segments.is_empty() {
+                    "원본 전체 전사"
+                } else {
+                    "원본 다시 전사…"
+                };
+                items.push((label, Some("Shift+P"), UiAction::Retranscribe));
+            }
+        }
+        items.extend([
+            (recording_label, Some("r"), UiAction::ToggleRecording),
+            ("오디오 파일 가져오기", Some("i"), UiAction::OpenImport),
+            ("회의 제목 검색", Some("/"), UiAction::StartSearch),
+            ("설정 열기", Some("S"), UiAction::OpenSettings),
+            ("목록 폭 초기화", Some("="), UiAction::ResetSidebarWidth),
+            ("종료", None, UiAction::Quit),
+        ]);
         self.context_menu = Some(ContextMenu {
             anchor_col: col,
             anchor_row: row,
-            title: "목록 작업".into(),
-            items: vec![
-                ContextMenuItem {
-                    label: "새 녹음 시작",
-                    shortcut: Some("r"),
-                    action: UiAction::ToggleRecording,
+            title: "작업 메뉴".into(),
+            items: items
+                .into_iter()
+                .map(|(label, shortcut, action)| ContextMenuItem {
+                    label,
+                    shortcut,
+                    action,
                     destructive: false,
                     separator_before: false,
-                },
-                ContextMenuItem {
-                    label: "오디오 파일 가져오기",
-                    shortcut: Some("i"),
-                    action: UiAction::OpenImport,
-                    destructive: false,
-                    separator_before: false,
-                },
-                ContextMenuItem {
-                    label: "목록 폭 초기화",
-                    shortcut: Some("="),
-                    action: UiAction::ResetSidebarWidth,
-                    destructive: false,
-                    separator_before: true,
-                },
-                ContextMenuItem {
-                    label: "설정 열기",
-                    shortcut: Some("S"),
-                    action: UiAction::OpenSettings,
-                    destructive: false,
-                    separator_before: false,
-                },
-            ],
+                })
+                .collect(),
             selected: 0,
             popup_rect: Rect::default(),
             item_rows: Vec::new(),
@@ -1124,7 +1133,7 @@ impl AppState {
             return;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q') => {}
             KeyCode::Char('j') | KeyCode::Down => {
                 menu.selected = (menu.selected + 1) % menu.items.len();
                 self.context_menu = Some(menu);
@@ -1139,11 +1148,13 @@ impl AppState {
             }
             KeyCode::Char(ch) => {
                 let needle = ch.to_string();
-                if let Some(item) = menu
-                    .items
-                    .iter()
-                    .find(|item| item.shortcut == Some(needle.as_str()))
-                {
+                if let Some(item) = menu.items.iter().find(|item| {
+                    item.shortcut.is_some_and(|shortcut| {
+                        shortcut == needle
+                            || (ch.is_ascii_uppercase()
+                                && shortcut.strip_prefix("Shift+") == Some(needle.as_str()))
+                    })
+                }) {
                     let action = item.action;
                     self.execute_action(action);
                 } else {
@@ -1245,7 +1256,7 @@ impl AppState {
                 self.select_meeting(id);
                 self.open_meeting_context_menu(col, row);
             } else {
-                self.open_sidebar_empty_context_menu(col, row);
+                self.open_actions_menu(col, row);
             }
         } else if rect_contains(self.regions.detail_body, col, row) {
             self.focus = Focus::Detail;
@@ -1459,7 +1470,7 @@ impl AppState {
         }
 
         if self.context_menu.is_some() {
-            self.handle_context_menu_key(key);
+            self.handle_context_menu_key(dubeolsik_command_key(key));
             return;
         }
 
@@ -1483,10 +1494,14 @@ impl AppState {
             return;
         }
 
+        let key = dubeolsik_command_key(key);
         let page_height = self.regions.detail_body.height as isize;
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('?') | KeyCode::F(1) => self.execute_action(UiAction::OpenHelp),
+            KeyCode::F(2) => {
+                self.open_actions_menu(self.regions.main_area.x, self.regions.main_area.y)
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::Sidebar => Focus::Detail,
@@ -2928,6 +2943,7 @@ impl AppState {
             JobProgress::ConvertingAudio => "오디오 변환",
             JobProgress::StartingEngine => "Whisper 시작",
             JobProgress::Inference(_) => "Whisper",
+            JobProgress::RetryingWithoutGlossary(_) => "용어 사전 없이 재전사",
             JobProgress::CheckingRepeats => "반복 구간 재확인",
             JobProgress::Saving => "결과 저장",
         };
@@ -3057,6 +3073,49 @@ fn is_supported_audio(path: &Path) -> bool {
     has_matching_extension(path, AUDIO_EXTENSIONS)
 }
 
+// Only compatibility jamo are unambiguous here. A Unicode syllable in NFD
+// arrives as successive conjoining jamo, which must not run commands.
+fn dubeolsik_command_key(mut event: KeyEvent) -> KeyEvent {
+    let KeyCode::Char(ch) = event.code else {
+        return event;
+    };
+    if !(event.modifiers - KeyModifiers::SHIFT).is_empty() {
+        return event;
+    }
+    let shifted = event.modifiers.contains(KeyModifiers::SHIFT);
+    let letter: char = match ch {
+        'ㅂ' => 'q',
+        'ㄷ' => 'e',
+        'ㄱ' => 'r',
+        'ㄲ' => 'R',
+        'ㅅ' => 't',
+        'ㅛ' => 'y',
+        'ㅑ' => 'i',
+        'ㅔ' => 'p',
+        'ㅖ' => 'P',
+        'ㅁ' => 'a',
+        'ㄴ' => 's',
+        // ㅇ can mean d (delete) or D (download). Plain text loses Shift.
+        'ㅇ' if shifted => 'D',
+        'ㅎ' => 'g',
+        'ㅗ' => 'h',
+        'ㅓ' => 'j',
+        'ㅏ' => 'k',
+        'ㅣ' => 'l',
+        'ㅌ' => 'x',
+        'ㅊ' => 'c',
+        'ㅜ' => 'n',
+        'ㅡ' => 'm',
+        _ => return event,
+    };
+    event.code = KeyCode::Char(if shifted {
+        letter.to_ascii_uppercase()
+    } else {
+        letter
+    });
+    event
+}
+
 fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
     rect.width > 0
         && rect.height > 0
@@ -3173,4 +3232,99 @@ pub fn run_tui(workspace: Arc<Workspace>) -> Result<()> {
     workspace.shutdown();
     let _ = &diarization::ENGINE;
     Ok(())
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use crate::config::RuntimeConfig;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn two_set_jamo_preserve_shift_boundaries_and_composed_text() {
+        for (ch, expected) in [
+            ('ㅓ', 'j'),
+            ('ᅥ', 'ᅥ'),
+            ('ㅏ', 'k'),
+            ('ㅊ', 'c'),
+            ('ㅖ', 'P'),
+            ('ㄲ', 'R'),
+            ('ㅎ', 'g'),
+            ('ㅇ', 'ㅇ'),
+            ('간', '간'),
+            ('x', 'x'),
+        ] {
+            assert_eq!(
+                dubeolsik_command_key(key(KeyCode::Char(ch))).code,
+                KeyCode::Char(expected)
+            );
+        }
+        let shifted = KeyEvent::new(KeyCode::Char('ㅎ'), KeyModifiers::SHIFT);
+        assert_eq!(dubeolsik_command_key(shifted).code, KeyCode::Char('G'));
+        for modifier in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            let modified = KeyEvent::new(KeyCode::Char('ㅂ'), modifier);
+            assert_eq!(dubeolsik_command_key(modified), modified);
+        }
+    }
+
+    #[test]
+    fn normal_commands_do_not_interpret_search_editor_or_paste_text() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let workspace = Workspace::open(RuntimeConfig::for_test(scratch.path().to_owned()))?;
+        let mut app = AppState::new(workspace)?;
+
+        app.handle_event(Event::Paste("ㅂ".into()));
+        for ch in "밖밖".chars() {
+            app.handle_event(Event::Key(key(KeyCode::Char(ch))));
+        }
+        assert!(!app.should_quit);
+        app.handle_event(Event::Key(key(KeyCode::Char('/'))));
+        for ch in "ㅂ회의".chars() {
+            app.handle_event(Event::Key(key(KeyCode::Char(ch))));
+        }
+        assert_eq!(app.search_query.as_str(), "ㅂ회의");
+        app.handle_event(Event::Key(key(KeyCode::Esc)));
+        app.modal = Some(Modal::NewRecordingTitle(LineInput::default()));
+        app.handle_event(Event::Key(key(KeyCode::Char('ㅂ'))));
+        app.handle_event(Event::Paste("한글 ㅖ".into()));
+        let Some(Modal::NewRecordingTitle(title)) = &app.modal else {
+            panic!("expected title editor")
+        };
+        assert_eq!(title.as_str(), "ㅂ한글 ㅖ");
+        assert!(!app.should_quit);
+
+        app.handle_event(Event::Key(key(KeyCode::Esc)));
+        app.handle_event(Event::Key(key(KeyCode::Char('ㅣ'))));
+        assert_eq!(app.focus, Focus::Detail);
+        app.handle_event(Event::Key(key(KeyCode::Char('ㅂ'))));
+        assert!(app.should_quit);
+        Ok(())
+    }
+
+    #[test]
+    fn function_key_menu_runs_actions_without_latin_letters() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let workspace = Workspace::open(RuntimeConfig::for_test(scratch.path().to_owned()))?;
+        let mut app = AppState::new(workspace)?;
+        app.handle_event(Event::Key(key(KeyCode::F(2))));
+        assert_eq!(app.context_menu.as_ref().unwrap().title, "작업 메뉴");
+        app.handle_event(Event::Key(key(KeyCode::Down)));
+        app.handle_event(Event::Key(key(KeyCode::Enter)));
+        assert!(matches!(app.modal, Some(Modal::ImportAudio(_))));
+
+        app.handle_event(Event::Key(key(KeyCode::Esc)));
+        app.handle_event(Event::Key(key(KeyCode::F(2))));
+        app.handle_event(Event::Key(key(KeyCode::Char('ㅓ'))));
+        assert_eq!(app.context_menu.as_ref().unwrap().selected, 1);
+        app.handle_event(Event::Key(key(KeyCode::Esc)));
+        assert!(app.context_menu.is_none());
+        Ok(())
+    }
 }

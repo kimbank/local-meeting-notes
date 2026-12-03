@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -24,6 +25,7 @@ pub(crate) enum JobProgress {
     ConvertingAudio,
     StartingEngine,
     Inference(u8),
+    RetryingWithoutGlossary(u8),
     CheckingRepeats,
     Saving,
 }
@@ -31,7 +33,7 @@ pub(crate) enum JobProgress {
 impl JobProgress {
     pub fn percent(self) -> Option<u8> {
         match self {
-            Self::Inference(percent) => Some(percent),
+            Self::Inference(percent) | Self::RetryingWithoutGlossary(percent) => Some(percent),
             _ => None,
         }
     }
@@ -101,7 +103,8 @@ fn process(
         return Ok(None);
     }
     control.check()?;
-    if mode == TranscriptMode::Resume && !meeting.segments.is_empty() {
+    let saved_loop = has_transcript_loop(&meeting.segments);
+    if mode == TranscriptMode::Resume && !meeting.segments.is_empty() && !saved_loop {
         return store.save_transcript(
             &meeting.id,
             &meeting.segments,
@@ -109,6 +112,12 @@ fn process(
             auto_separate,
         );
     }
+    // An older version could save a loop. A successful repair also needs fresh speaker labels.
+    let mode = if saved_loop {
+        TranscriptMode::Replace
+    } else {
+        mode
+    };
 
     let work = tempfile::tempdir()?;
     let wav = work.path().join("audio.wav");
@@ -118,14 +127,53 @@ fn process(
     let mut audio = hound::WavReader::open(&wav)?;
     let rate = f64::from(audio.spec().sample_rate);
     let duration = f64::from(audio.duration()) / rate;
-    let segments = transcribe_wav(
-        executable.clone(),
-        models,
-        language,
-        &wav,
-        &work.path().join("transcript"),
-        control,
-    )?;
+    let plain_models = Models {
+        whisper: models.whisper.clone(),
+        glossary_prompt: None,
+    };
+    let retry_progress = |progress: JobProgress| {
+        control.report(JobProgress::RetryingWithoutGlossary(
+            progress.percent().unwrap_or(0),
+        ));
+    };
+    let decode = |without_glossary: bool| -> Result<_> {
+        let (selected, prefix, job) = if without_glossary {
+            control.check()?;
+            retry_progress(JobProgress::StartingEngine);
+            let progress: Option<Progress<'_>> = control.progress.map(|_| &retry_progress as _);
+            (
+                &plain_models,
+                "without-glossary",
+                JobControl {
+                    progress,
+                    ..control
+                },
+            )
+        } else {
+            (models, "transcript", control)
+        };
+        let segments = transcribe_wav(
+            executable.clone(),
+            selected,
+            language,
+            &wav,
+            &work.path().join(prefix),
+            job,
+        )?;
+        Ok((segments, selected))
+    };
+    let has_glossary = models.glossary_prompt.is_some();
+    let mut without_glossary = saved_loop && has_glossary;
+    let (mut segments, mut selected_models) = decode(without_glossary)?;
+    let require_text = mode == TranscriptMode::Replace;
+    if let Err(problem) = validate_transcript(&segments, require_text) {
+        if without_glossary || !has_glossary {
+            return Err(problem);
+        }
+        without_glossary = true;
+        (segments, selected_models) = decode(true)?;
+        validate_transcript(&segments, true)?;
+    }
     let segments = retry_repeated_fillers(segments, duration, |start, end| {
         control.check()?;
         control.report(JobProgress::CheckingRepeats);
@@ -136,7 +184,7 @@ fn process(
         write_audio_range(&mut audio, &clip, first, last)?;
         transcribe_wav(
             executable.clone(),
-            models,
+            selected_models,
             language,
             &clip,
             &output,
@@ -147,8 +195,41 @@ fn process(
         )
     });
     control.check()?;
+    validate_transcript(&segments, require_text || without_glossary)?;
     control.report(JobProgress::Saving);
     store.write_transcript(&meeting.id, &segments, duration, auto_separate, mode)
+}
+
+fn validate_transcript(segments: &[Segment], require_text: bool) -> Result<()> {
+    if require_text && segments.is_empty() {
+        return Err("새 전사 결과가 비어 저장하지 않았습니다.".into());
+    }
+    if has_transcript_loop(segments) {
+        return Err("전사 결과 대부분에 같은 문장이 반복되어 저장하지 않았습니다. 다른 Whisper 모델로 다시 시도해 주세요.".into());
+    }
+    Ok(())
+}
+
+fn has_transcript_loop(segments: &[Segment]) -> bool {
+    // Require a sustained, whole-transcript failure; normal short repetitions are common in speech.
+    const MIN_OCCURRENCES: usize = 20;
+    if segments.len() < MIN_OCCURRENCES {
+        return false;
+    }
+    let mut counts = HashMap::new();
+    for segment in segments {
+        let (count, first_start) = counts
+            .entry(segment.text.trim())
+            .or_insert((0, segment.start));
+        *count += 1;
+        if *count >= MIN_OCCURRENCES
+            && *count * 10 >= segments.len() * 9
+            && segment.end - *first_start >= 30.0
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_audio_range(
@@ -289,7 +370,12 @@ pub fn transcribe_preview(
 fn configure_prompt(whisper: &mut Command, glossary: Option<&str>) {
     if let Some(prompt) = glossary {
         // whisper.cpp ignores even a carried prompt when max-context is zero.
-        whisper.args(["--prompt", prompt, "--carry-initial-prompt", "--max-context"]);
+        whisper.args([
+            "--prompt",
+            prompt,
+            "--carry-initial-prompt",
+            "--max-context",
+        ]);
         whisper.arg((prompt.len() + 1).to_string());
     } else {
         whisper.args(["--max-context", "0"]);
@@ -523,6 +609,155 @@ fn read_transcript(path: &Path, duration: f64) -> Result<Vec<Segment>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_segment(index: usize, text: &str) -> Segment {
+        Segment {
+            id: index + 1,
+            start: (index * 2) as f64,
+            end: (index * 2 + 2) as f64,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn flags_sustained_repetition_across_most_of_the_transcript() {
+        let mut repeated: Vec<_> = (0..100).map(|i| test_segment(i, "같은 문장")).collect();
+        assert!(has_transcript_loop(&repeated));
+        assert!(!has_transcript_loop(&repeated[..6]));
+        for segment in &mut repeated[..10] {
+            segment.text = format!("내용 {}", segment.id);
+        }
+        assert!(has_transcript_loop(&repeated));
+        repeated[10].text = "다음 안건".into();
+        assert!(!has_transcript_loop(&repeated));
+        let rapid: Vec<_> = (0..25)
+            .map(|i| Segment {
+                start: i as f64 / 2.0,
+                end: (i + 1) as f64 / 2.0,
+                ..test_segment(i, "네")
+            })
+            .collect();
+        assert!(!has_transcript_loop(&rapid));
+        assert!(validate_transcript(&[], false).is_ok());
+        assert!(validate_transcript(&[], true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_a_collapsed_decode_without_glossary_before_replacing_saved_text() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path();
+        let ffmpeg = dir.join("ffmpeg");
+        let whisper = dir.join("whisper-cli");
+        std::fs::write(
+            &ffmpeg,
+            r#"#!/bin/sh
+while [ "$1" != "-i" ]; do shift; done
+input=$2
+for output do :; done
+exec cp "$input" "$output"
+"#,
+        )?;
+        std::fs::write(
+            &whisper,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+variant=plain
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --prompt) variant=prompted ;;
+        --max-context) shift; context=$1 ;;
+        -of) shift; output=$1 ;;
+    esac
+    shift
+done
+[ "$variant" = prompted ] || [ "$context" = 0 ] || exit 1
+echo "$variant" >> "$dir/calls"
+exec cp "$dir/$variant.json" "$output.json"
+"#,
+        )?;
+        for executable in [&ffmpeg, &whisper] {
+            std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let source = dir.join("original.wav");
+        let mut wav = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 1,
+                bits_per_sample: 16,
+                sample_rate: 16000,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..(40 * 16000) {
+            wav.write_sample(0_i16)?;
+        }
+        wav.finalize()?;
+        let store = Store::new(dir.join("state"))?;
+        let id = store.import_audio(&source, "queued")?.id;
+        store.save_transcript(&id, &[test_segment(0, "수정한 기존 문장")], 40.0, false)?;
+        let repeated: Vec<_> = (0..20).map(|i| test_segment(i, "같은 질문?")).collect();
+        let encode = |segments: &[Segment]| {
+            serde_json::json!({
+                "transcription": segments.iter().map(|s| serde_json::json!({
+                    "offsets": { "from": (1000.0 * s.start) as u64, "to": (1000.0 * s.end) as u64 },
+                    "text": s.text,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string()
+        };
+        let loop_json = encode(&repeated);
+        std::fs::write(dir.join("prompted.json"), &loop_json)?;
+        let models = Models {
+            whisper: "unused".into(),
+            glossary_prompt: Some("우리팀".into()),
+        };
+        let saw_retry = AtomicBool::new(false);
+        let run = |meeting: Meeting, mode| {
+            process(
+                |engine| Some(dir.join(engine)),
+                &store,
+                &meeting,
+                &models,
+                "ko",
+                false,
+                mode,
+                JobControl {
+                    cancelled: &AtomicBool::new(false),
+                    progress: Some(&|phase| {
+                        if matches!(phase, JobProgress::RetryingWithoutGlossary(_)) {
+                            saw_retry.store(true, Ordering::Relaxed);
+                        }
+                    }),
+                },
+            )
+        };
+        for rejected in [&loop_json, &encode(&[])] {
+            std::fs::write(dir.join("plain.json"), rejected)?;
+            let err = run(store.queue_retranscription(&id)?, TranscriptMode::Replace).unwrap_err();
+            store.fail(&id, &err.to_string())?;
+            assert_eq!(store.list()?[0].segments[0].text, "수정한 기존 문장");
+        }
+        let healthy = [test_segment(0, "다시 인식한 문장")];
+        std::fs::write(dir.join("plain.json"), encode(&healthy))?;
+        run(store.queue_retranscription(&id)?, TranscriptMode::Replace)?;
+        assert_eq!(store.list()?[0].segments, healthy);
+        assert!(saw_retry.load(Ordering::Relaxed));
+
+        // Recover a bad result already saved by an older version, including regular retry.
+        store.save_transcript(&id, &repeated, 40.0, false)?;
+        store.fail(&id, "중단")?;
+        run(store.queue(&id)?.unwrap(), TranscriptMode::Resume)?;
+        assert_eq!(store.list()?[0].segments, healthy);
+        let calls = std::fs::read_to_string(dir.join("calls"))?;
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["prompted", "plain", "prompted", "plain", "prompted", "plain", "plain"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn whisper_enables_prompt_context_only_for_a_configured_glossary() {
