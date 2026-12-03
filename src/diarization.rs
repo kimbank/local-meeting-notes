@@ -1,5 +1,6 @@
 use crate::{
-    pipeline::{command, engine, normalize_audio, run_inference, JobControl},
+    config::RuntimeConfig,
+    pipeline::{command, normalize_audio, run_inference, JobControl},
     store::{default_speaker_name, Meeting, Segment, SpeakerLabels, SpeakerModels, Store},
     Result,
 };
@@ -9,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
     thread,
 };
-use tauri::AppHandle;
 
 pub const ENGINE: &str = "sherpa-onnx-offline-speaker-diarization";
 const MAX_MODEL_THREADS: usize = 4;
@@ -26,7 +26,7 @@ struct Turn {
 }
 
 pub fn run(
-    app: &AppHandle,
+    cfg: &RuntimeConfig,
     store: &Store,
     meeting: &Meeting,
     models: &SpeakerModels,
@@ -37,8 +37,8 @@ pub fn run(
     }
     let work = tempfile::tempdir()?;
     let wav = work.path().join("audio.wav");
-    normalize_audio(engine(app, "ffmpeg"), &meeting.original, &wav, control)?;
-    let turns = analyze(engine(app, ENGINE), &wav, models, control)?;
+    normalize_audio(cfg.engine("ffmpeg"), &meeting.original, &wav, control)?;
+    let turns = analyze(cfg.engine(ENGINE), &wav, models, control)?;
     let mut labels = map_labels(&turns, &meeting.segments);
     labels.assign_remaining_segments(&meeting.segments)?;
     control.check()?;

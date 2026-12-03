@@ -1,10 +1,12 @@
 use crate::{
-    recording::{PreviewChunk, PreviewPart, PreviewTranscript},
-    store::{Meeting, Models, Segment, Store},
+    config::RuntimeConfig,
+    recording::PreviewChunk,
+    store::{Meeting, Models, Segment, Store, TranscriptMode},
     Result,
 };
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -13,12 +15,31 @@ use std::{
     thread,
     time::Duration,
 };
-use tauri::{AppHandle, Manager};
 
+#[cfg(test)]
 const ENGINES: [&str; 2] = ["ffmpeg", "whisper-cli"];
-const FINAL_TRANSCRIPT_ARGS: &[&str] = &["--max-context", "0"];
 const REPEATED_FILLER_CONTEXT: f64 = 2.0;
-pub(crate) type Progress<'a> = &'a (dyn Fn(u8) + Sync);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobProgress {
+    Preparing,
+    ConvertingAudio,
+    StartingEngine,
+    Inference(u8),
+    RetryingWithoutGlossary(u8),
+    CheckingRepeats,
+    Saving,
+}
+
+impl JobProgress {
+    pub fn percent(self) -> Option<u8> {
+        match self {
+            Self::Inference(percent) | Self::RetryingWithoutGlossary(percent) => Some(percent),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) type Progress<'a> = &'a (dyn Fn(JobProgress) + Sync);
 
 #[derive(Clone, Copy)]
 pub(crate) struct JobControl<'a> {
@@ -27,6 +48,12 @@ pub(crate) struct JobControl<'a> {
 }
 
 impl JobControl<'_> {
+    fn report(self, progress: JobProgress) {
+        if let Some(report) = self.progress {
+            report(progress);
+        }
+    }
+
     pub fn check(self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -38,75 +65,46 @@ impl JobControl<'_> {
     }
 }
 
-pub(crate) fn engine(app: &AppHandle, name: &str) -> Option<PathBuf> {
-    let bundled = app
-        .path()
-        .resource_dir()
-        .ok()
-        .map(|dir| dir.join("runtime").join(name));
-    let executable = app.path().executable_dir().ok().map(|dir| dir.join(name));
-    let mut paths = bundled.into_iter().chain(executable);
-    paths.find(|path| path.is_file()).or_else(|| {
-        if !cfg!(debug_assertions) {
-            return None;
-        }
-        let configured =
-            std::env::var_os("MEETING_ENGINE_DIR").map(|dir| PathBuf::from(dir).join(name));
-        let path = std::env::var_os("PATH");
-        configured
-            .into_iter()
-            .chain(
-                path.as_ref()
-                    .into_iter()
-                    .flat_map(std::env::split_paths)
-                    .map(|dir| dir.join(name)),
-            )
-            .find(|path| path.is_file())
-    })
-}
-
-pub fn missing_engines(app: &AppHandle) -> Vec<String> {
-    ENGINES
-        .into_iter()
-        .filter(|name| engine(app, name).is_none())
-        .map(str::to_owned)
-        .collect()
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn run(
-    app: &AppHandle,
+    cfg: &RuntimeConfig,
     store: &Store,
     meeting: &Meeting,
     models: &Models,
+    language: &str,
     auto_separate: bool,
-    preview: PreviewTranscript,
+    mode: TranscriptMode,
     control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
     process(
-        |name| engine(app, name),
+        |name| cfg.engine(name),
         store,
         meeting,
         models,
+        language,
         auto_separate,
-        preview,
+        mode,
         control,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process(
     engine_path: impl Fn(&str) -> Option<PathBuf>,
     store: &Store,
     meeting: &Meeting,
     models: &Models,
+    language: &str,
     auto_separate: bool,
-    preview: PreviewTranscript,
+    mode: TranscriptMode,
     control: JobControl<'_>,
 ) -> Result<Option<Meeting>> {
     if !store.begin_transcription(&meeting.id)? {
         return Ok(None);
     }
     control.check()?;
-    if !meeting.segments.is_empty() {
+    let saved_loop = has_transcript_loop(&meeting.segments);
+    if mode == TranscriptMode::Resume && !meeting.segments.is_empty() && !saved_loop {
         return store.save_transcript(
             &meeting.id,
             &meeting.segments,
@@ -114,6 +112,12 @@ fn process(
             auto_separate,
         );
     }
+    // An older version could save a loop. A successful repair also needs fresh speaker labels.
+    let mode = if saved_loop {
+        TranscriptMode::Replace
+    } else {
+        mode
+    };
 
     let work = tempfile::tempdir()?;
     let wav = work.path().join("audio.wav");
@@ -123,53 +127,56 @@ fn process(
     let mut audio = hound::WavReader::open(&wav)?;
     let rate = f64::from(audio.spec().sample_rate);
     let duration = f64::from(audio.duration()) / rate;
-    let reused = if preview.model.as_ref() == Some(&models.whisper) {
-        merge_preview(preview.parts, duration, |start, end| {
+    let plain_models = Models {
+        whisper: models.whisper.clone(),
+        glossary_prompt: None,
+    };
+    let retry_progress = |progress: JobProgress| {
+        control.report(JobProgress::RetryingWithoutGlossary(
+            progress.percent().unwrap_or(0),
+        ));
+    };
+    let decode = |without_glossary: bool| -> Result<_> {
+        let (selected, prefix, job) = if without_glossary {
             control.check()?;
-            let first = (start * rate).round() as u32;
-            let last = (end * rate).round() as u32;
-            if first == last {
-                return Ok(Vec::new());
-            }
-            let output = work.path().join(format!("gap-{first}"));
-            let gap = output.with_extension("wav");
-            write_audio_range(&mut audio, &gap, first, last)?;
-            transcribe_wav(
-                executable.clone(),
-                models,
-                &gap,
-                &output,
+            retry_progress(JobProgress::StartingEngine);
+            let progress: Option<Progress<'_>> = control.progress.map(|_| &retry_progress as _);
+            (
+                &plain_models,
+                "without-glossary",
                 JobControl {
-                    progress: Some(&|percent| {
-                        if let Some(progress) = control.progress {
-                            let covered = start + (end - start) * f64::from(percent) / 100.0;
-                            progress((100.0 * covered / duration) as u8);
-                        }
-                    }),
+                    progress,
                     ..control
                 },
             )
-        })
-        .unwrap_or_else(|error| {
-            eprintln!("Could not reuse recording preview: {error}");
-            None
-        })
-    } else {
-        None
-    };
-    control.check()?;
-    let segments = match reused {
-        Some(segments) => segments,
-        None => transcribe_wav(
+        } else {
+            (models, "transcript", control)
+        };
+        let segments = transcribe_wav(
             executable.clone(),
-            models,
+            selected,
+            language,
             &wav,
-            &work.path().join("transcript"),
-            control,
-        )?,
+            &work.path().join(prefix),
+            job,
+        )?;
+        Ok((segments, selected))
     };
+    let has_glossary = models.glossary_prompt.is_some();
+    let mut without_glossary = saved_loop && has_glossary;
+    let (mut segments, mut selected_models) = decode(without_glossary)?;
+    let require_text = mode == TranscriptMode::Replace;
+    if let Err(problem) = validate_transcript(&segments, require_text) {
+        if without_glossary || !has_glossary {
+            return Err(problem);
+        }
+        without_glossary = true;
+        (segments, selected_models) = decode(true)?;
+        validate_transcript(&segments, true)?;
+    }
     let segments = retry_repeated_fillers(segments, duration, |start, end| {
         control.check()?;
+        control.report(JobProgress::CheckingRepeats);
         let first = (start * rate).round() as u32;
         let last = (end * rate).round() as u32;
         let output = work.path().join(format!("repeat-{first}-{last}"));
@@ -177,7 +184,8 @@ fn process(
         write_audio_range(&mut audio, &clip, first, last)?;
         transcribe_wav(
             executable.clone(),
-            models,
+            selected_models,
+            language,
             &clip,
             &output,
             JobControl {
@@ -187,7 +195,95 @@ fn process(
         )
     });
     control.check()?;
-    store.save_transcript(&meeting.id, &segments, duration, auto_separate)
+    validate_transcript(&segments, require_text || without_glossary)?;
+    control.report(JobProgress::Saving);
+    store.write_transcript(&meeting.id, &segments, duration, auto_separate, mode)
+}
+
+fn validate_transcript(segments: &[Segment], require_text: bool) -> Result<()> {
+    if require_text && segments.is_empty() {
+        return Err("새 전사 결과가 비어 저장하지 않았습니다.".into());
+    }
+    if has_transcript_loop(segments) {
+        return Err("전사 결과에 같은 문장이 장시간 반복되어 저장하지 않았습니다. 다른 Whisper 모델로 다시 시도해 주세요.".into());
+    }
+    Ok(())
+}
+
+fn has_transcript_loop(segments: &[Segment]) -> bool {
+    const MIN_OCCURRENCES: usize = 20;
+    const MIN_SPAN: f64 = 30.0;
+    const MAX_PHRASES: usize = 3;
+    if segments.len() < MIN_OCCURRENCES {
+        return false;
+    }
+
+    // Use the same key across punctuation, spacing and case variations.
+    let keys: Vec<String> = segments
+        .iter()
+        .map(|segment| {
+            segment
+                .text
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .collect();
+    let mut totals = HashMap::new();
+    let mut short_counts = HashMap::new();
+    let mut last_seen = HashMap::new();
+    let mut run_start = 0;
+    for (index, (segment, key)) in segments.iter().zip(&keys).enumerate() {
+        let key = key.as_str();
+        // Short replies are common. Only flag one dominating almost the entire meeting for minutes.
+        if key.chars().nth(3).is_none() {
+            let (count, first_start) = short_counts.entry(key).or_insert((0, segment.start));
+            *count += 1;
+            if !key.is_empty()
+                && *count >= 100
+                && *count * 100 >= segments.len() * 95
+                && segment.end - *first_start >= 180.0
+            {
+                return true;
+            }
+            last_seen.clear();
+            run_start = index + 1;
+            continue;
+        }
+        let (count, _, last_end) = totals.entry(key).or_insert((0, segment.start, segment.end));
+        *count += 1;
+        *last_end = segment.end;
+
+        // Track the longest contiguous run containing at most three different phrases.
+        if index > 0 && segment.start - segments[index - 1].end > 5.0 {
+            last_seen.clear();
+            run_start = index;
+        }
+        last_seen.insert(key, index);
+        if last_seen.len() > MAX_PHRASES {
+            let (&oldest, &last_index) = last_seen.iter().min_by_key(|(_, i)| *i).unwrap();
+            last_seen.remove(oldest);
+            run_start = last_index + 1;
+        }
+        if index + 1 - run_start >= MIN_OCCURRENCES
+            && segment.end - segments[run_start].start >= MIN_SPAN
+        {
+            return true;
+        }
+    }
+
+    // A recurring phrase can be interspersed with unrelated lines. Count only the
+    // top three recurring phrases, so varied dialogue cannot accumulate into a match.
+    let mut recurring: Vec<_> = totals.into_values().filter(|(n, _, _)| *n >= 4).collect();
+    recurring.sort_unstable_by_key(|&(n, _, _)| std::cmp::Reverse(n));
+    let (mut count, mut start, mut end) = (0, f64::INFINITY, 0.0_f64);
+    for (n, first, last) in recurring.into_iter().take(MAX_PHRASES) {
+        count += n;
+        start = start.min(first);
+        end = end.max(last);
+    }
+    count >= MIN_OCCURRENCES && count * 10 >= segments.len() * 9 && end - start >= MIN_SPAN
 }
 
 fn write_audio_range(
@@ -270,99 +366,13 @@ fn retry_repeated_fillers(
     result
 }
 
-fn merge_preview(
-    parts: Vec<PreviewPart>,
-    duration: f64,
-    mut transcribe_gap: impl FnMut(f64, f64) -> Result<Vec<Segment>>,
-) -> Result<Option<Vec<Segment>>> {
-    const BOUNDARY_SECONDS: f64 = 1.0;
-    let mut segments = Vec::new();
-    let mut gaps = Vec::new();
-    let mut covered = 0.0;
-    for part in parts.into_iter().filter(|part| !part.segments.is_empty()) {
-        let end = part.end.min(duration);
-        if !part.start.is_finite()
-            || !part.end.is_finite()
-            || part.start < covered
-            || end <= part.start
-        {
-            return Ok(None);
-        }
-        if part.start > covered {
-            gaps.push((covered, part.start));
-        }
-        covered = end;
-        segments.extend(part.segments.into_iter().filter_map(|mut segment| {
-            segment.end = segment.end.min(end);
-            (segment.start >= part.start && segment.start < segment.end).then_some(segment)
-        }));
-    }
-    if segments.is_empty() {
-        return Ok(None);
-    }
-    if covered < duration {
-        gaps.push((covered, duration));
-    }
-
-    // Re-decode context on each side and replace whole cached segments at the seam.
-    let mut replacements: Vec<(f64, f64)> = Vec::new();
-    for (start, end) in gaps {
-        let mut start = (start - BOUNDARY_SECONDS).max(0.0);
-        let mut end = (end + BOUNDARY_SECONDS).min(duration);
-        for segment in segments.iter().rev() {
-            if segment.start < start && start < segment.end {
-                start = segment.start;
-            }
-        }
-        for segment in &segments {
-            if segment.start < end && end < segment.end {
-                end = segment.end;
-            }
-        }
-        match replacements.last_mut() {
-            Some((_, last_end)) if start <= *last_end => *last_end = last_end.max(end),
-            _ => replacements.push((start, end)),
-        }
-    }
-    if replacements.as_slice() == [(0.0, duration)] {
-        return Ok(None);
-    }
-
-    let mut recovered = Vec::new();
-    for &(start, end) in &replacements {
-        let replacement = transcribe_gap(start, end)?;
-        if replacement.is_empty()
-            && segments
-                .iter()
-                .any(|segment| segment.start < end && start < segment.end)
-        {
-            return Ok(None);
-        }
-        recovered.extend(replacement.into_iter().filter_map(|mut segment| {
-            segment.start += start;
-            segment.end = (segment.end + start).min(end);
-            (segment.start < segment.end).then_some(segment)
-        }));
-    }
-    segments.retain(|segment| {
-        !replacements
-            .iter()
-            .any(|&(start, end)| segment.start < end && start < segment.end)
-    });
-    segments.extend(recovered);
-    segments.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
-    for (index, segment) in segments.iter_mut().enumerate() {
-        segment.id = index + 1;
-    }
-    Ok((!segments.is_empty()).then_some(segments))
-}
-
 pub fn transcribe_preview(
     engine_path: impl Fn(&str) -> Option<PathBuf>,
     models: &Models,
+    language: &str,
     chunk: PreviewChunk,
     control: JobControl<'_>,
-) -> Result<PreviewPart> {
+) -> Result<Vec<Segment>> {
     control.check()?;
     let rate = f64::from(chunk.sample_rate);
     let start = chunk.first_sample as f64 / rate;
@@ -399,6 +409,7 @@ pub fn transcribe_preview(
     let mut segments = transcribe_wav(
         engine_path("whisper-cli"),
         models,
+        language,
         &wav,
         &work.path().join("transcript"),
         control,
@@ -407,16 +418,28 @@ pub fn transcribe_preview(
         segment.start += start;
         segment.end = (segment.end + start).min(end);
     }
-    Ok(PreviewPart {
-        start,
-        end,
-        segments,
-    })
+    Ok(segments)
+}
+
+fn configure_prompt(whisper: &mut Command, glossary: Option<&str>) {
+    if let Some(prompt) = glossary {
+        // whisper.cpp ignores even a carried prompt when max-context is zero.
+        whisper.args([
+            "--prompt",
+            prompt,
+            "--carry-initial-prompt",
+            "--max-context",
+        ]);
+        whisper.arg((prompt.len() + 1).to_string());
+    } else {
+        whisper.args(["--max-context", "0"]);
+    }
 }
 
 fn transcribe_wav(
     executable: Option<PathBuf>,
     models: &Models,
+    language: &str,
     wav: &Path,
     output: &Path,
     control: JobControl<'_>,
@@ -431,13 +454,13 @@ fn transcribe_wav(
         .arg(&models.whisper)
         .arg("-f")
         .arg(wav)
-        .args(["-l", "ko", "-oj", "-of"])
-        .arg(output)
-        .args(FINAL_TRANSCRIPT_ARGS);
+        .args(["-l", language, "-oj", "-of"])
+        .arg(output);
+    configure_prompt(&mut whisper, models.glossary_prompt.as_deref());
     if control.progress.is_some() {
         whisper.arg("--print-progress");
     }
-    run_inference(&mut whisper, "한국어 전사", &["--no-gpu"], control)?;
+    run_inference(&mut whisper, "음성 전사", &["--no-gpu"], control)?;
     read_transcript(&output.with_extension("json"), duration)
 }
 
@@ -448,6 +471,7 @@ pub(crate) fn normalize_audio(
     control: JobControl<'_>,
 ) -> Result<()> {
     let mut ffmpeg = command(path, "ffmpeg")?;
+    control.report(JobProgress::ConvertingAudio);
     ffmpeg
         .args([
             "-nostdin",
@@ -498,9 +522,7 @@ pub(crate) fn run_inference(
 ) -> Result<Vec<u8>> {
     let launch = |command: &mut Command| -> Result<Output> {
         control.check()?;
-        if let Some(progress) = control.progress {
-            progress(0);
-        }
+        control.report(JobProgress::StartingEngine);
         let result = streaming_output(command, control);
         control.check()?;
         Ok(result.map_err(|error| format!("{stage} 실행 오류 ({error})"))?)
@@ -553,7 +575,7 @@ fn streaming_output(command: &mut Command, control: JobControl<'_>) -> io::Resul
                     progress_percent(&String::from_utf8_lossy(&line))
                         .map(|percent| (progress, percent))
                 }) {
-                    progress(percent);
+                    progress(JobProgress::Inference(percent));
                 } else {
                     logs.extend_from_slice(&line);
                 }
@@ -641,6 +663,242 @@ fn read_transcript(path: &Path, duration: f64) -> Result<Vec<Segment>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_segment(index: usize, text: &str) -> Segment {
+        Segment {
+            id: index + 1,
+            start: (index * 2) as f64,
+            end: (index * 2 + 2) as f64,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn flags_sustained_repetition_across_most_of_the_transcript() {
+        let mut repeated: Vec<_> = (0..100).map(|i| test_segment(i, "같은 문장")).collect();
+        assert!(has_transcript_loop(&repeated));
+        assert!(!has_transcript_loop(&repeated[..6]));
+        for segment in &mut repeated[..10] {
+            segment.text = format!("내용 {}", segment.id);
+        }
+        assert!(has_transcript_loop(&repeated));
+        repeated[10].text = "다음 안건".into();
+        assert!(has_transcript_loop(&repeated)); // a long uninterrupted tail still repeats
+        for segment in repeated.iter_mut().step_by(2) {
+            segment.text = format!("각기 다른 안건 {}", segment.id);
+        }
+        assert!(!has_transcript_loop(&repeated));
+        let rapid: Vec<_> = (0..25)
+            .map(|i| Segment {
+                start: i as f64 / 2.0,
+                end: (i + 1) as f64 / 2.0,
+                ..test_segment(i, "네")
+            })
+            .collect();
+        assert!(!has_transcript_loop(&rapid));
+        assert!(validate_transcript(&[], false).is_ok());
+        assert!(validate_transcript(&[], true).is_err());
+    }
+
+    #[test]
+    fn recognizes_dominant_variants_scattered_across_a_meeting() {
+        // Reproduce the counts from the incident with synthetic text; the most frequent
+        // phrase alone accounts for just 89.16%. Gaps prevent local runs in this fixture.
+        let scattered: Vec<_> = (0..3082)
+            .map(|i| {
+                let text = match (i * 37) % 3082 {
+                    0..2748 => "다음 일정은?".into(),
+                    2748..2881 => "다음 일정 말인가요?".into(),
+                    2881..2927 => "안내 시간은?".into(),
+                    2927..2957 => "잠시 기다릴까요?".into(),
+                    other => format!("다른 안건 {other}"),
+                };
+                Segment {
+                    start: (i * 10) as f64,
+                    end: (i * 10 + 2) as f64,
+                    ..test_segment(i, &text)
+                }
+            })
+            .collect();
+        assert!(has_transcript_loop(&scattered));
+    }
+
+    #[test]
+    fn recognizes_a_local_loop_without_rejecting_short_replies_or_normal_dialogue() {
+        let mut varied: Vec<_> = (0..180)
+            .map(|i| test_segment(i, &format!("서로 다른 발화 {i}")))
+            .collect();
+        for (i, segment) in varied[60..100].iter_mut().enumerate() {
+            segment.text = ["네", "맞아요", "예"][i % 3].into();
+        }
+        assert!(!has_transcript_loop(&varied));
+        for (i, segment) in varied[60..100].iter_mut().enumerate() {
+            segment.text = [
+                "정확한 일정인가요?",
+                "정확한 일정인가요.",
+                "일정이 언제인가요?",
+                "일정 정했나요?",
+            ][i % 4]
+                .into();
+        }
+        assert!(has_transcript_loop(&varied));
+        for (i, segment) in varied.iter_mut().enumerate() {
+            segment.text = format!("회의에서 되풀이하는 다른 표현 {}", i % 8);
+        }
+        assert!(!has_transcript_loop(&varied));
+    }
+
+    #[test]
+    fn short_replies_only_fail_when_one_dominates_an_entire_meeting_for_minutes() {
+        for text in ["네.", "Q?"] {
+            let mut replies: Vec<_> = (0..120).map(|i| test_segment(i, text)).collect();
+            assert!(has_transcript_loop(&replies));
+            assert!(!has_transcript_loop(&replies[..80]));
+            for segment in &mut replies[..7] {
+                segment.text = "예".into();
+            }
+            assert!(!has_transcript_loop(&replies)); // ordinary confirmations below 95%
+            for (i, segment) in replies.iter_mut().enumerate() {
+                segment.text = text.into();
+                segment.start = i as f64;
+                segment.end = (i + 1) as f64;
+            }
+            assert!(!has_transcript_loop(&replies)); // a sequence shorter than three minutes
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retries_a_collapsed_decode_without_glossary_before_replacing_saved_text() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path();
+        let ffmpeg = dir.join("ffmpeg");
+        let whisper = dir.join("whisper-cli");
+        std::fs::write(
+            &ffmpeg,
+            r#"#!/bin/sh
+while [ "$1" != "-i" ]; do shift; done
+input=$2
+for output do :; done
+exec cp "$input" "$output"
+"#,
+        )?;
+        std::fs::write(
+            &whisper,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+variant=plain
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --prompt) variant=prompted ;;
+        --max-context) shift; context=$1 ;;
+        -of) shift; output=$1 ;;
+    esac
+    shift
+done
+[ "$variant" = prompted ] || [ "$context" = 0 ] || exit 1
+echo "$variant" >> "$dir/calls"
+exec cp "$dir/$variant.json" "$output.json"
+"#,
+        )?;
+        for executable in [&ffmpeg, &whisper] {
+            std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let source = dir.join("original.wav");
+        let mut wav = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 1,
+                bits_per_sample: 16,
+                sample_rate: 16000,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..(40 * 16000) {
+            wav.write_sample(0_i16)?;
+        }
+        wav.finalize()?;
+        let store = Store::new(dir.join("state"))?;
+        let id = store.import_audio(&source, "queued")?.id;
+        store.save_transcript(&id, &[test_segment(0, "수정한 기존 문장")], 40.0, false)?;
+        let repeated: Vec<_> = (0..20).map(|i| test_segment(i, "같은 질문?")).collect();
+        let encode = |segments: &[Segment]| {
+            serde_json::json!({
+                "transcription": segments.iter().map(|s| serde_json::json!({
+                    "offsets": { "from": (1000.0 * s.start) as u64, "to": (1000.0 * s.end) as u64 },
+                    "text": s.text,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string()
+        };
+        let loop_json = encode(&repeated);
+        std::fs::write(dir.join("prompted.json"), &loop_json)?;
+        let models = Models {
+            whisper: "unused".into(),
+            glossary_prompt: Some("우리팀".into()),
+        };
+        let saw_retry = AtomicBool::new(false);
+        let run = |meeting: Meeting, mode| {
+            process(
+                |engine| Some(dir.join(engine)),
+                &store,
+                &meeting,
+                &models,
+                "ko",
+                false,
+                mode,
+                JobControl {
+                    cancelled: &AtomicBool::new(false),
+                    progress: Some(&|phase| {
+                        if matches!(phase, JobProgress::RetryingWithoutGlossary(_)) {
+                            saw_retry.store(true, Ordering::Relaxed);
+                        }
+                    }),
+                },
+            )
+        };
+        for rejected in [&loop_json, &encode(&[])] {
+            std::fs::write(dir.join("plain.json"), rejected)?;
+            let err = run(store.queue_retranscription(&id)?, TranscriptMode::Replace).unwrap_err();
+            store.fail(&id, &err.to_string())?;
+            assert_eq!(store.list()?[0].segments[0].text, "수정한 기존 문장");
+        }
+        let healthy = [test_segment(0, "다시 인식한 문장")];
+        std::fs::write(dir.join("plain.json"), encode(&healthy))?;
+        run(store.queue_retranscription(&id)?, TranscriptMode::Replace)?;
+        assert_eq!(store.list()?[0].segments, healthy);
+        assert!(saw_retry.load(Ordering::Relaxed));
+
+        // Recover a bad result already saved by an older version, including regular retry.
+        store.save_transcript(&id, &repeated, 40.0, false)?;
+        store.fail(&id, "중단")?;
+        run(store.queue(&id)?.unwrap(), TranscriptMode::Resume)?;
+        assert_eq!(store.list()?[0].segments, healthy);
+        let calls = std::fs::read_to_string(dir.join("calls"))?;
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["prompted", "plain", "prompted", "plain", "prompted", "plain", "plain"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn whisper_enables_prompt_context_only_for_a_configured_glossary() {
+        let mut plain = Command::new("whisper-cli");
+        configure_prompt(&mut plain, None);
+        assert_eq!(plain.get_args().collect::<Vec<_>>(), ["--max-context", "0"]);
+
+        let mut with_terms = Command::new("whisper-cli");
+        let prompt = "누리팀, API";
+        configure_prompt(&mut with_terms, Some(prompt));
+        assert_eq!(
+            with_terms.get_args().collect::<Vec<_>>(),
+            ["--prompt", prompt, "--carry-initial-prompt", "--max-context", &(prompt.len() + 1).to_string()],
+        );
+    }
+
 
     #[test]
     fn only_repeated_fillers_are_retried() {
@@ -734,7 +992,9 @@ mod tests {
             JobControl {
                 cancelled: &AtomicBool::new(false),
                 progress: Some(&|value| {
-                    percent.store(value, Ordering::Relaxed);
+                    if let Some(value) = value.percent() {
+                        percent.store(value, Ordering::Relaxed);
+                    }
                 }),
             },
         )?;
@@ -760,7 +1020,7 @@ mod tests {
             JobControl {
                 cancelled: &cancelled,
                 progress: Some(&|percent| {
-                    if percent == 25 {
+                    if percent == JobProgress::Inference(25) {
                         cancelled.store(true, Ordering::Release);
                     }
                 }),
@@ -777,53 +1037,39 @@ mod tests {
     }
 
     #[test]
-    fn reuses_completed_ranges_and_replaces_segments_at_gap_edges() -> Result<()> {
-        let segment = |start, end, text: &str| Segment {
-            id: 0,
-            start,
-            end,
-            text: text.into(),
+    fn explicit_retranscription_reads_the_source_even_with_saved_text() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let store = Store::new(scratch.path().join("state"))?;
+        let source = scratch.path().join("source.wav");
+        std::fs::write(&source, b"audio")?;
+        let id = store.import_audio(&source, "queued")?.id;
+        let prior = Segment {
+            id: 1,
+            start: 0.0,
+            end: 1.0,
+            text: "기존".into(),
         };
-        let parts = vec![
-            PreviewPart {
-                start: 0.0,
-                end: 10.0,
-                segments: vec![segment(2.0, 4.0, "앞부분"), segment(8.0, 10.0, "잘린 발언")],
+        store.save_transcript(&id, &[prior], 1.0, false)?;
+        let meeting = store.queue_retranscription(&id)?;
+        let models = Models {
+            whisper: "unused".into(),
+            glossary_prompt: None,
+        };
+        let result = process(
+            |_| None,
+            &store,
+            &meeting,
+            &models,
+            "ko",
+            false,
+            TranscriptMode::Replace,
+            JobControl {
+                cancelled: &AtomicBool::new(false),
+                progress: None,
             },
-            PreviewPart {
-                start: 10.0,
-                end: 15.0,
-                segments: Vec::new(),
-            },
-            PreviewPart {
-                start: 15.0,
-                end: 25.0,
-                segments: vec![
-                    segment(15.0, 17.0, "겹친 발언"),
-                    segment(20.0, 22.0, "뒷부분"),
-                ],
-            },
-        ];
-        let mut gaps = Vec::new();
-        let result = merge_preview(parts, 27.0, |start, end| {
-            gaps.push((start, end));
-            Ok(vec![segment(0.0, end - start, "보충 전사")])
-        })?
-        .expect("parts should be reused");
-        assert_eq!(gaps, [(8.0, 17.0), (24.0, 27.0)]);
-        assert_eq!(
-            result
-                .iter()
-                .map(|part| (part.id, part.start, part.end, part.text.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (1, 2.0, 4.0, "앞부분"),
-                (2, 8.0, 17.0, "보충 전사"),
-                (3, 20.0, 22.0, "뒷부분"),
-                (4, 24.0, 27.0, "보충 전사"),
-            ]
         );
-        assert!(merge_preview(Vec::new(), 27.0, |_, _| unreachable!())?.is_none());
+        assert!(result.is_err()); // decoding needs FFmpeg, unlike cached recovery
+        assert_eq!(store.list()?[0].segments[0].text, "기존");
         Ok(())
     }
 
@@ -835,8 +1081,15 @@ mod tests {
         let pack = PathBuf::from(std::env::var("MEETING_TEST_MODEL_PACK")?);
         let audio = PathBuf::from(std::env::var("MEETING_TEST_AUDIO")?);
         let engines = PathBuf::from(std::env::var("MEETING_ENGINE_DIR")?);
-        store.install_models(&pack)?;
-        let models = store.models()?.ok_or("model pack was not installed")?;
+        let whisper_path = if pack.is_file() {
+            pack
+        } else {
+            pack.join(crate::store::WHISPER)
+        };
+        let models = Models {
+            whisper: whisper_path,
+            glossary_prompt: None,
+        };
         let wav = scratch.path().join("preview-source.wav");
         let cancelled = AtomicBool::new(false);
         let control = JobControl {
@@ -856,6 +1109,7 @@ mod tests {
         let preview = transcribe_preview(
             |name| Some(engines.join(name)),
             &models,
+            "ko",
             PreviewChunk {
                 samples,
                 sample_rate: 16000,
@@ -863,9 +1117,8 @@ mod tests {
             },
             control,
         )?;
-        assert!(!preview.segments.is_empty());
+        assert!(!preview.is_empty());
         assert!(preview
-            .segments
             .iter()
             .all(|segment| segment.start >= 5.0 && segment.end <= 10.0));
         let meeting = store.import_audio(&audio, "queued")?;
@@ -874,8 +1127,9 @@ mod tests {
             &store,
             &meeting,
             &models,
+            "ko",
             false,
-            PreviewTranscript::default(),
+            TranscriptMode::Resume,
             control,
         )?;
         let result = store.list()?.remove(0);
@@ -888,42 +1142,6 @@ mod tests {
             result.segments.len()
         );
 
-        let meeting = store.import_audio(&audio, "queued")?;
-        let cached = Segment {
-            id: 99,
-            start: 0.5,
-            end: 1.0,
-            text: "재사용 검증".into(),
-        };
-        process(
-            |name| ENGINES.contains(&name).then(|| engines.join(name)),
-            &store,
-            &meeting,
-            &models,
-            false,
-            PreviewTranscript {
-                model: Some(models.whisper.clone()),
-                parts: vec![PreviewPart {
-                    start: 0.0,
-                    end: 5.0,
-                    segments: vec![cached],
-                }],
-            },
-            control,
-        )?;
-        let result = store
-            .list()?
-            .into_iter()
-            .find(|item| item.id == meeting.id)
-            .unwrap();
-        assert_eq!(result.status, "ready");
-        assert_eq!(result.segments[0].text, "재사용 검증");
-        assert_eq!(result.segments[0].id, 1);
-        assert!(result
-            .segments
-            .iter()
-            .skip(1)
-            .any(|segment| segment.start >= 4.0));
         Ok(())
     }
 }

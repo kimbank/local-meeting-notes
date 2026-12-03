@@ -1,0 +1,33 @@
+[package]
+name = "local-meeting-notes"
+version = "0.2.0"
+edition = "2021"
+default-run = "sotes"
+
+[[bin]]
+name = "sotes"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+cpal = "0.16"
+crossterm = "0.28"
+hound = "3.5"
+ratatui = "0.29"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shellexpand = "3"
+tempfile = "3"
+toml = "0.8"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+which = "7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSString", "NSURL"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
